@@ -23,9 +23,12 @@ local OUT_DIR = "/mnt/us/documents/The Daily"
 
 local DEFAULT_CONFIG = [[-- The Daily config. Edit over USB, then re-run from the menu.
 return {
-    -- Masthead + weather location (Open-Meteo, no key). Set lat/lon for your home.
-    title    = "The Morning Edition",
-    location = { name = "", lat = nil, lon = nil },  -- e.g. name="Nashville, TN", lat=36.1627, lon=-86.7816
+    -- Masthead + weather (Open-Meteo, no key). `locations` = one line per city.
+    title     = "The Morning Edition",
+    locations = {
+        -- { name = "Springdale, AR",  lat = 36.1867, lon = -94.1288 },
+        -- { name = "Bentonville, AR", lat = 36.3729, lon = -94.2088 },
+    },
 
     -- Sections, each a group of feeds. 1440 has no RSS: use kill-the-newsletter.com
     -- to turn the email into an Atom feed, then paste that URL here.
@@ -259,31 +262,43 @@ local WMO = {
     [85]="Snow showers", [86]="Snow showers", [95]="Thunderstorm", [96]="Thunderstorm", [99]="Thunderstorm",
 }
 
-function TheDaily:weatherHtml(cfg)
-    local loc = cfg.location
-    if not loc or not loc.lat or not loc.lon then return "" end
-    local ok, rapidjson = pcall(require, "rapidjson"); if not ok then return "" end
+-- one city's line, e.g. "Springdale, AR — now 54°F, Overcast. Today 58°/41°F."
+local function weather_line(loc)
+    if not loc or not loc.lat or not loc.lon then return nil end
+    local ok, rapidjson = pcall(require, "rapidjson"); if not ok then return nil end
     local url = string.format(
         "https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
         .. "&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min,weather_code"
         .. "&temperature_unit=fahrenheit&timezone=auto", tostring(loc.lat), tostring(loc.lon))
     local resp = http_do{ url = url }
-    if not resp then return "" end
+    if not resp then return nil end
     local pok, w = pcall(rapidjson.decode, resp)
-    if not pok or not w or not w.current then return "" end
+    if not pok or not w or not w.current then return nil end
     local cur = w.current
     local desc = WMO[cur.weather_code] or ""
-    local hi, lo = "", ""
+    local hi, lo = "?", "?"
     if w.daily and w.daily.temperature_2m_max then
         hi = math.floor(w.daily.temperature_2m_max[1] + 0.5)
         lo = math.floor(w.daily.temperature_2m_min[1] + 0.5)
     end
-    return string.format(
-        '<div style="border:1px solid #000;padding:6px;margin-bottom:8px;">'
-        .. '<b>%s</b> — now %s°F, %s. Today %s°/%s°F.</div>\n',
-        escape_html(loc.name ~= "" and loc.name or "Weather"),
+    return string.format('<b>%s</b> — now %s°F, %s. Today %s°/%s°F.',
+        escape_html((loc.name and loc.name ~= "") and loc.name or "Weather"),
         tostring(math.floor((cur.temperature_2m or 0) + 0.5)), escape_html(desc),
         tostring(hi), tostring(lo))
+end
+
+function TheDaily:weatherHtml(cfg)
+    -- accept either a single `location` or a list `locations`
+    local locs = cfg.locations
+    if not locs then locs = cfg.location and { cfg.location } or {} end
+    local lines = {}
+    for _loc_i, loc in ipairs(locs) do
+        local line = weather_line(loc)
+        if line then lines[#lines+1] = line end
+    end
+    if #lines == 0 then return "" end
+    return '<div style="border:1px solid #000;padding:6px;margin-bottom:8px;">'
+        .. table.concat(lines, "<br/>") .. "</div>\n"
 end
 
 function TheDaily:buildIssue(cfg)
