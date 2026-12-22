@@ -8,7 +8,7 @@ compatibility_flags = ["nodejs_compat"]
 #   wrangler kv namespace create MAIL
 [[kv_namespaces]]
 binding = "MAIL"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
+id = "c36820b8f64f4a6094e1f12ab2726100"
 
 # Optional: gate /feed behind a shared token so the feed isn't public.
 #   wrangler secret put FEED_TOKEN
