@@ -11,10 +11,21 @@ local Dispatcher      = require("dispatcher")
 local Event           = require("ui/event")
 local InfoMessage     = require("ui/widget/infomessage")
 local InputDialog     = require("ui/widget/inputdialog")
-local Menu            = require("ui/widget/menu")
 local UIManager       = require("ui/uimanager")
 local LuaSettings     = require("luasettings")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local FrameContainer  = require("ui/widget/container/framecontainer")
+local CenterContainer = require("ui/widget/container/centercontainer")
+local VerticalGroup   = require("ui/widget/verticalgroup")
+local HorizontalGroup = require("ui/widget/horizontalgroup")
+local VerticalSpan    = require("ui/widget/verticalspan")
+local HorizontalSpan  = require("ui/widget/horizontalspan")
+local TextBoxWidget   = require("ui/widget/textboxwidget")
+local Button          = require("ui/widget/button")
+local Geom            = require("ui/geometry")
+local Font            = require("ui/font")
+local Size            = require("ui/size")
+local Blitbuffer      = require("ffi/blitbuffer")
 local Screen          = require("device").screen
 local lfs             = require("libs/libkoreader-lfs")
 local _               = require("gettext")
@@ -135,56 +146,119 @@ local function open_folder(path)
     else FileManager:showFiles(path) end
 end
 
--- ---------- the dashboard ---------------------------------------------------
+-- ---------- the dashboard (visual tile grid) --------------------------------
 
-function TheDesk:tiles()
+function TheDesk:closeDesk()
+    if self.desk then UIManager:close(self.desk); self.desk = nil end
+end
+
+-- fire a cross-plugin event; if nothing handles it, explain which app is missing
+function TheDesk:fire(event_name, missing_msg)
+    self:closeDesk()
+    if not self.ui:handleEvent(Event:new(event_name)) then
+        UIManager:show(InfoMessage:new{ text = missing_msg })
+    end
+end
+
+function TheDesk:tileDefs()
+    local at_startup = self:settings():isTrue("at_startup")
     return {
-        { text = _("📰  The Daily — today's issue"), callback = function()
-            UIManager:close(self.menu)
-            if not self.ui:handleEvent(Event:new("GenerateTheDaily")) then
-                UIManager:show(InfoMessage:new{ text = _("The Daily plugin isn't installed.") })
-            end
-        end },
-        { text = _("✍️   New note"), callback = function()
-            UIManager:close(self.menu); self:newNote() end },
-        { text = _("📝  Edit latest note"), callback = function()
-            UIManager:close(self.menu); self:editLatestNote() end },
-        { text = _("📓  Notes — browse folder"), callback = function()
-            UIManager:close(self.menu); open_folder(NOTES_DIR) end },
-        { text = _("📚  Library — my books"), callback = function()
-            UIManager:close(self.menu); open_folder(DOCS_DIR) end },
-        { text = _("🧩  Puzzles"), callback = function()
-            UIManager:close(self.menu)
-            if not self.ui:handleEvent(Event:new("Sudoku")) then
-                UIManager:show(InfoMessage:new{ text = _(
-                    "Install the sudoku / wordsearch plugins, then launch them from the menu.") })
-            end
-        end },
-        { text = _("🔄  Check for updates"), callback = function()
-            UIManager:close(self.menu); self:checkForUpdates() end },
-        { text = _("⚙️   Open at startup: ") .. (self:settings():isTrue("at_startup") and _("ON") or _("OFF")),
-          callback = function()
-            UIManager:close(self.menu)
+        { glyph = "📰", title = _("The Daily"), action = function()
+            self:fire("GenerateTheDaily", _("The Daily plugin isn't installed.")) end },
+        { glyph = "📖", title = _("Bible"), action = function()
+            self:fire("BibleRead", _("The Bible plugin isn't installed.")) end },
+        { glyph = "🕯️", title = _("Lectio"), action = function()
+            self:fire("BibleLectio", _("The Bible plugin isn't installed.")) end },
+        { glyph = "🏋️", title = _("Workout"), action = function()
+            self:fire("WorkoutOpen", _("The Workout plugin isn't installed.")) end },
+        { glyph = "🧩", title = _("Crossword"), action = function()
+            self:fire("ShowCrossword", _("The Crossword plugin isn't installed.")) end },
+        { glyph = "✍️", title = _("New note"), action = function()
+            self:closeDesk(); self:newNote() end },
+        { glyph = "📓", title = _("Notes"), action = function()
+            self:closeDesk(); open_folder(NOTES_DIR) end },
+        { glyph = "📚", title = _("Library"), action = function()
+            self:closeDesk(); open_folder(DOCS_DIR) end },
+        { glyph = "🔄", title = _("Updates"), action = function()
+            self:closeDesk(); self:checkForUpdates() end },
+        { glyph = "⚙️", title = (at_startup and _("Home: ON") or _("Home: OFF")), action = function()
             local s = self:settings(); s:toggle("at_startup"); s:flush()
-            UIManager:show(InfoMessage:new{ timeout = 2, text = s:isTrue("at_startup")
-                and _("The Desk will open when KOReader starts.")
-                or  _("The Desk will no longer open at startup.") })
+            self:closeDesk(); self:openDesk()  -- reopen so the label reflects the new state
         end },
+        { glyph = "✕", title = _("Close"), action = function() self:closeDesk() end },
+    }
+end
+
+-- one tile = a bordered, rounded card with a big glyph over a title, as a Button
+function TheDesk:makeTile(def, w, h)
+    return Button:new{
+        text = def.glyph .. "  " .. def.title,
+        width = w,
+        height = h,
+        align = "center",
+        bordersize = Size.border.window,
+        radius = Size.radius.window,
+        margin = 0,
+        padding = Size.padding.default,
+        text_font_face = "cfont",
+        text_font_size = 20,
+        text_font_bold = false,
+        callback = function() def.action() end,
     }
 end
 
 function TheDesk:openDesk()
-    self.menu = Menu:new{
-        title = _("The Desk") .. "  ·  " .. os.date("%a %d %b"),
-        item_table = self:tiles(),
-        is_borderless = true,
-        is_popout = false,
-        width = Screen:getWidth(),
-        height = Screen:getHeight(),
-        onMenuSelect = function(_m, item) if item.callback then item.callback() end end,
-        close_callback = function() if self.menu then UIManager:close(self.menu) end end,
+    local scr_w, scr_h = Screen:getWidth(), Screen:getHeight()
+    local cols   = 2
+    local gap    = Screen:scaleBySize(14)
+    local margin = Screen:scaleBySize(20)
+    local tile_w = math.floor((scr_w - 2 * margin - (cols - 1) * gap) / cols)
+    local tile_h = Screen:scaleBySize(118)
+
+    -- masthead
+    local header = TextBoxWidget:new{
+        text = _("The Desk"), face = Font:getFace("cfont", 34), bold = true,
+        alignment = "center", width = scr_w - 2 * margin,
     }
-    UIManager:show(self.menu)
+    local subhead = TextBoxWidget:new{
+        text = os.date("%A, %B %d"), face = Font:getFace("cfont", 18),
+        alignment = "center", width = scr_w - 2 * margin, fgcolor = Blitbuffer.COLOR_DARK_GRAY,
+    }
+
+    -- tile grid
+    local defs = self:tileDefs()
+    local grid = VerticalGroup:new{ align = "center" }
+    local i = 1
+    while i <= #defs do
+        local row = HorizontalGroup:new{ align = "center" }
+        for c = 1, cols do
+            local d = defs[i]
+            if d then
+                table.insert(row, self:makeTile(d, tile_w, tile_h))
+                if c < cols then table.insert(row, HorizontalSpan:new{ width = gap }) end
+            end
+            i = i + 1
+        end
+        table.insert(grid, row)
+        table.insert(grid, VerticalSpan:new{ width = gap })
+    end
+
+    local content = VerticalGroup:new{ align = "center",
+        VerticalSpan:new{ width = Screen:scaleBySize(28) },
+        header,
+        VerticalSpan:new{ width = Screen:scaleBySize(4) },
+        subhead,
+        VerticalSpan:new{ width = Screen:scaleBySize(26) },
+        grid,
+    }
+
+    self.desk = FrameContainer:new{
+        width = scr_w, height = scr_h,
+        background = Blitbuffer.COLOR_WHITE, bordersize = 0, padding = 0, margin = 0,
+        CenterContainer:new{ dimen = Geom:new{ w = scr_w, h = scr_h }, content },
+    }
+    self.desk.covers_fullscreen = true
+    UIManager:show(self.desk, "full")
 end
 
 -- ---------- wiring -----------------------------------------------------------

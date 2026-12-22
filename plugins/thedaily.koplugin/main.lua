@@ -23,22 +23,49 @@ local OUT_DIR = "/mnt/us/documents/The Daily"
 
 local DEFAULT_CONFIG = [[-- The Daily config. Edit over USB, then re-run from the menu.
 return {
-    sources = {
-        { name = "Quanta Magazine",     url = "https://api.quantamagazine.org/feed/" },
-        { name = "NASA Breaking News",  url = "https://www.nasa.gov/feed/" },
-    },
-    max_per_source = 6,       -- articles per feed
-    fetch_full     = true,    -- if a feed only gives a summary, fetch the page
+    -- Masthead + weather location (Open-Meteo, no key). Set lat/lon for your home.
+    title    = "The Morning Edition",
+    location = { name = "", lat = nil, lon = nil },  -- e.g. name="Nashville, TN", lat=36.1627, lon=-86.7816
 
-    -- OPTIONAL AI brief. Leave endpoint empty to disable.
-    -- provider "anthropic" (/v1/messages) or "openai" (/v1/chat/completions).
+    -- Sections, each a group of feeds. 1440 has no RSS: use kill-the-newsletter.com
+    -- to turn the email into an Atom feed, then paste that URL here.
+    sections = {
+        { name = "Top Stories", feeds = {
+            -- { name = "1440 Daily Digest", url = "https://kill-the-newsletter.com/feeds/XXXX.xml" },
+            { name = "NPR Top", url = "https://feeds.npr.org/1001/rss.xml" },
+        }},
+        { name = "Politics", feeds = {
+            { name = "NPR Politics", url = "https://feeds.npr.org/1014/rss.xml" },
+        }},
+        { name = "Technology", feeds = {
+            { name = "Ars Technica", url = "https://feeds.arstechnica.com/arstechnica/index" },
+            { name = "The Verge",    url = "https://www.theverge.com/rss/index.xml" },
+        }},
+        { name = "Business", feeds = {
+            { name = "NPR Business", url = "https://feeds.npr.org/1006/rss.xml" },
+        }},
+        { name = "Finance", feeds = {
+            { name = "MarketWatch", url = "https://feeds.content.dowjones.io/public/rss/mw_topstories" },
+        }},
+        { name = "Retail", feeds = {
+            { name = "Retail Dive", url = "https://www.retaildive.com/feeds/news/" },
+        }},
+    },
+    max_per_feed = 5,         -- articles per feed
+    fetch_full   = true,      -- if a feed only gives a summary, fetch the page
+
+    -- AI "columns": short generated pieces. Each gets the day's headlines as input.
+    columns = {
+        { title = "Editor's Brief", prompt = "You are the editor of a personal morning paper. "
+            .. "From these headlines, write a warm ~150-word brief on what matters today." },
+    },
+
+    -- AI provider. Leave endpoint empty to disable all generated text.
     ai = {
         provider = "anthropic",
         endpoint = "",            -- anthropic: https://api.anthropic.com/v1/messages
         api_key  = "",            -- your key; stays on the device only
         model    = "claude-haiku-5-5",
-        prompt   = "You are the editor of a personal morning brief. From these "
-                .. "headlines, write a warm 150-word summary of what matters today.",
     },
 }
 ]]
@@ -166,7 +193,7 @@ end
 
 -- ---------- AI brief (optional) ---------------------------------------------
 
-function TheDaily:aiBrief(cfg, headlines)
+function TheDaily:aiText(cfg, system, user)
     local ai = cfg.ai
     if not ai or not ai.endpoint or ai.endpoint == "" then return nil end
     local ok, rapidjson = pcall(require, "rapidjson"); if not ok then return nil end
@@ -174,14 +201,13 @@ function TheDaily:aiBrief(cfg, headlines)
     if not provider then
         provider = ai.endpoint:match("anthropic") and "anthropic" or "openai"
     end
-    local system = ai.prompt or "Summarize today's headlines."
     local body, headers
     if provider == "anthropic" then
         body = rapidjson.encode({
             model = ai.model or "claude-haiku-5-5",
             max_tokens = 1024,
             system = system,
-            messages = { { role = "user", content = headlines } },
+            messages = { { role = "user", content = user } },
         })
         headers = {
             ["Content-Type"]      = "application/json",
@@ -194,7 +220,7 @@ function TheDaily:aiBrief(cfg, headlines)
             model = ai.model or "gpt-4o-mini",
             messages = {
                 { role = "system", content = system },
-                { role = "user",   content = headlines },
+                { role = "user",   content = user },
             },
         })
         headers = {
@@ -224,81 +250,135 @@ end
 
 -- ---------- build & open -----------------------------------------------------
 
+local WMO = {
+    [0]="Clear", [1]="Mainly clear", [2]="Partly cloudy", [3]="Overcast",
+    [45]="Fog", [48]="Rime fog", [51]="Light drizzle", [53]="Drizzle", [55]="Heavy drizzle",
+    [61]="Light rain", [63]="Rain", [65]="Heavy rain", [66]="Freezing rain", [67]="Freezing rain",
+    [71]="Light snow", [73]="Snow", [75]="Heavy snow", [77]="Snow grains",
+    [80]="Rain showers", [81]="Rain showers", [82]="Violent showers",
+    [85]="Snow showers", [86]="Snow showers", [95]="Thunderstorm", [96]="Thunderstorm", [99]="Thunderstorm",
+}
+
+function TheDaily:weatherHtml(cfg)
+    local loc = cfg.location
+    if not loc or not loc.lat or not loc.lon then return "" end
+    local ok, rapidjson = pcall(require, "rapidjson"); if not ok then return "" end
+    local url = string.format(
+        "https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
+        .. "&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min,weather_code"
+        .. "&temperature_unit=fahrenheit&timezone=auto", tostring(loc.lat), tostring(loc.lon))
+    local resp = http_do{ url = url }
+    if not resp then return "" end
+    local pok, w = pcall(rapidjson.decode, resp)
+    if not pok or not w or not w.current then return "" end
+    local cur = w.current
+    local desc = WMO[cur.weather_code] or ""
+    local hi, lo = "", ""
+    if w.daily and w.daily.temperature_2m_max then
+        hi = math.floor(w.daily.temperature_2m_max[1] + 0.5)
+        lo = math.floor(w.daily.temperature_2m_min[1] + 0.5)
+    end
+    return string.format(
+        '<div style="border:1px solid #000;padding:6px;margin-bottom:8px;">'
+        .. '<b>%s</b> — now %s°F, %s. Today %s°/%s°F.</div>\n',
+        escape_html(loc.name ~= "" and loc.name or "Weather"),
+        tostring(math.floor((cur.temperature_2m or 0) + 0.5)), escape_html(desc),
+        tostring(hi), tostring(lo))
+end
+
 function TheDaily:buildIssue(cfg)
     local Trapper = require("ui/trapper")
-    local date = os.date("%Y-%m-%d")
-    local articles = {}   -- { title, source, link, html }
+    local date = os.date("%A, %B %d, %Y")
+    local masthead = cfg.title or "The Daily"
 
-    local sources = cfg.sources or {}
-    for i, src in ipairs(sources) do
-        Trapper:info(string.format(_("Fetching feed %d/%d: %s"), i, #sources, src.name or src.url))
-        local xml = http_do{ url = src.url }
-        if xml then
-            local items = parse_feed(xml, cfg.max_per_source or 6)
-            for j, it in ipairs(items) do
-                local html = it.html
-                if (not html or #html < 400) and cfg.fetch_full ~= false and it.link ~= "" then
-                    Trapper:info(string.format(_("%s — article %d/%d"), src.name or "feed", j, #items))
-                    local page = http_do{ url = it.link }
-                    if page then
-                        local full = extract_readable(page)
-                        if full and #full > #(html or "") then html = full end
+    -- normalize to sections (back-compat with old flat `sources`)
+    local sections = cfg.sections
+    if not sections then sections = { { name = "News", feeds = cfg.sources or {} } } end
+
+    local grouped, all_titles, total = {}, {}, 0
+    for si, sec in ipairs(sections) do
+        local arts = {}
+        for fi, feed in ipairs(sec.feeds or {}) do
+            Trapper:info(string.format(_("%s: feed %d/%d"), sec.name or "Section", fi, #sec.feeds))
+            local xml = http_do{ url = feed.url }
+            if xml then
+                local items = parse_feed(xml, cfg.max_per_feed or cfg.max_per_source or 5)
+                for j, it in ipairs(items) do
+                    local html = it.html
+                    if (not html or #html < 400) and cfg.fetch_full ~= false and it.link ~= "" then
+                        Trapper:info(string.format(_("%s — %s %d/%d"), sec.name or "", feed.name or "feed", j, #items))
+                        local page = http_do{ url = it.link }
+                        if page then
+                            local full = extract_readable(page)
+                            if full and #full > #(html or "") then html = full end
+                        end
                     end
+                    total = total + 1
+                    all_titles[#all_titles+1] = "[" .. (sec.name or "") .. "] " .. it.title
+                    arts[#arts+1] = { n = total, title = it.title, source = feed.name or feed.url,
+                        link = it.link, html = (html and #html > 0) and html or "<p><i>(no content)</i></p>" }
                 end
-                articles[#articles+1] = {
-                    title = it.title, source = src.name or src.url, link = it.link,
-                    html = (html and #html > 0) and html or "<p><i>(no content)</i></p>",
-                }
             end
-        else
-            articles[#articles+1] = { title = (src.name or src.url).." — unavailable",
-                source = src.name or src.url, link = "", html = "<p><i>could not fetch feed</i></p>" }
+        end
+        grouped[#grouped+1] = { name = sec.name or ("Section " .. si), articles = arts }
+    end
+
+    -- AI columns (each gets the day's headlines)
+    local columns_html = ""
+    if cfg.columns and cfg.ai and cfg.ai.endpoint and cfg.ai.endpoint ~= "" and #all_titles > 0 then
+        local headlines = table.concat(all_titles, "\n")
+        for _ci, col in ipairs(cfg.columns) do
+            Trapper:info(string.format(_("Writing: %s"), col.title or "column"))
+            local text = self:aiText(cfg, col.prompt or "Summarize today's news.", headlines)
+            if text then
+                columns_html = columns_html .. string.format(
+                    '<h2>%s</h2>\n<p>%s</p>\n',
+                    escape_html(col.title or "Column"), escape_html(text):gsub("\n", "<br/>"))
+            end
         end
     end
 
-    -- optional AI brief
-    local brief_html = ""
-    if #articles > 0 and cfg.ai and cfg.ai.endpoint and cfg.ai.endpoint ~= "" then
-        Trapper:info(_("Writing your brief…"))
-        local titles = {}
-        for _, a in ipairs(articles) do titles[#titles+1] = a.title end
-        local brief = self:aiBrief(cfg, table.concat(titles, "\n"))
-        if brief then
-            brief_html = '<h2 id="brief">Brief</h2>\n<p>'
-                .. escape_html(brief):gsub("\n","<br/>") .. "</p>\n"
-        end
-    end
+    -- weather
+    Trapper:info(_("Checking weather…"))
+    local weather_html = self:weatherHtml(cfg)
 
-    -- table of contents + article bodies (anchors = tap-through navigation)
+    -- contents + bodies, grouped by section
     local toc, bodies = {}, {}
-    for n, a in ipairs(articles) do
-        local anchor = "a" .. n
-        toc[#toc+1] = string.format('<li><a href="#%s">%s</a> <small>— %s</small></li>',
-            anchor, escape_html(a.title), escape_html(a.source))
-        local src_link = a.link ~= "" and string.format(
-            '<p><small><a href="%s">source ↗</a></small></p>', escape_html(a.link)) or ""
-        bodies[#bodies+1] = string.format(
-            '<hr/>\n<h2 id="%s">%s</h2>\n<p><small>%s</small></p>\n%s%s',
-            anchor, escape_html(a.title), escape_html(a.source), a.html, src_link)
+    for _, sec in ipairs(grouped) do
+        if #sec.articles > 0 then
+            toc[#toc+1] = "<li><b>" .. escape_html(sec.name) .. "</b><ul>"
+            bodies[#bodies+1] = '<h2 style="border-bottom:2px solid #000;">' .. escape_html(sec.name) .. "</h2>"
+            for _, a in ipairs(sec.articles) do
+                local anchor = "a" .. a.n
+                toc[#toc+1] = string.format('<li><a href="#%s">%s</a> <small>— %s</small></li>',
+                    anchor, escape_html(a.title), escape_html(a.source))
+                local src_link = a.link ~= "" and string.format(
+                    '<p><small><a href="%s">source ↗</a></small></p>', escape_html(a.link)) or ""
+                bodies[#bodies+1] = string.format(
+                    '<h3 id="%s">%s</h3>\n<p><small>%s</small></p>\n%s%s<hr/>',
+                    anchor, escape_html(a.title), escape_html(a.source), a.html, src_link)
+            end
+            toc[#toc+1] = "</ul></li>"
+        end
     end
 
     local html = string.format([[<!DOCTYPE html>
-<html><head><meta charset="utf-8"/><title>The Daily — %s</title></head>
+<html><head><meta charset="utf-8"/><title>%s — %s</title></head>
 <body>
-<h1>The Daily</h1>
+<h1>%s</h1>
 <p><i>%s · %d articles</i></p>
-%s<h2>Contents</h2>
-<ol>
+%s%s<h2>Contents</h2>
+<ul>
 %s
-</ol>
+</ul>
 %s
-</body></html>]], date, date, #articles, brief_html,
-        table.concat(toc, "\n"), table.concat(bodies, "\n"))
+</body></html>]], escape_html(masthead), date, escape_html(masthead), date, total,
+        weather_html, columns_html, table.concat(toc, "\n"), table.concat(bodies, "\n"))
 
     mkdir_p(OUT_DIR)
-    local path = string.format("%s/The Daily - %s.html", OUT_DIR, date)
+    local path = string.format("%s/%s - %s.html", OUT_DIR, masthead, os.date("%Y-%m-%d"))
     if not write_file(path, html) then return nil, _("could not write issue file") end
-    return path, nil, #articles
+    return path, nil, total
 end
 
 function TheDaily:generate()
