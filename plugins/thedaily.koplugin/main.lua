@@ -31,11 +31,12 @@ return {
     fetch_full     = true,    -- if a feed only gives a summary, fetch the page
 
     -- OPTIONAL AI brief. Leave endpoint empty to disable.
-    -- Any OpenAI-compatible chat-completions endpoint works.
+    -- provider "anthropic" (/v1/messages) or "openai" (/v1/chat/completions).
     ai = {
-        endpoint = "",            -- e.g. "https://api.openai.com/v1/chat/completions"
+        provider = "anthropic",
+        endpoint = "",            -- anthropic: https://api.anthropic.com/v1/messages
         api_key  = "",            -- your key; stays on the device only
-        model    = "gpt-4o-mini",
+        model    = "claude-haiku-5-5",
         prompt   = "You are the editor of a personal morning brief. From these "
                 .. "headlines, write a warm 150-word summary of what matters today.",
     },
@@ -169,20 +170,56 @@ function TheDaily:aiBrief(cfg, headlines)
     local ai = cfg.ai
     if not ai or not ai.endpoint or ai.endpoint == "" then return nil end
     local ok, rapidjson = pcall(require, "rapidjson"); if not ok then return nil end
-    local body = rapidjson.encode({
-        model = ai.model or "gpt-4o-mini",
-        messages = {
-            { role="system", content=ai.prompt or "Summarize today's headlines." },
-            { role="user",   content=headlines },
-        },
-    })
-    local resp, err = http_do{ url=ai.endpoint, method="POST", body=body, headers={
-        ["Content-Type"]="application/json", ["Content-Length"]=tostring(#body),
-        ["Authorization"]="Bearer "..(ai.api_key or "") } }
+    local provider = ai.provider
+    if not provider then
+        provider = ai.endpoint:match("anthropic") and "anthropic" or "openai"
+    end
+    local system = ai.prompt or "Summarize today's headlines."
+    local body, headers
+    if provider == "anthropic" then
+        body = rapidjson.encode({
+            model = ai.model or "claude-haiku-5-5",
+            max_tokens = 1024,
+            system = system,
+            messages = { { role = "user", content = headlines } },
+        })
+        headers = {
+            ["Content-Type"]      = "application/json",
+            ["Content-Length"]    = tostring(#body),
+            ["x-api-key"]         = ai.api_key or "",
+            ["anthropic-version"] = "2023-06-01",
+        }
+    else -- openai-compatible
+        body = rapidjson.encode({
+            model = ai.model or "gpt-4o-mini",
+            messages = {
+                { role = "system", content = system },
+                { role = "user",   content = headlines },
+            },
+        })
+        headers = {
+            ["Content-Type"]   = "application/json",
+            ["Content-Length"] = tostring(#body),
+            ["Authorization"]  = "Bearer " .. (ai.api_key or ""),
+        }
+    end
+    local resp, err = http_do{ url = ai.endpoint, method = "POST", body = body, headers = headers }
     if not resp then logger.warn("The Daily: AI request failed:", err); return nil end
     local pok, parsed = pcall(rapidjson.decode, resp)
-    if not pok or not parsed or not parsed.choices or not parsed.choices[1] then return nil end
-    return parsed.choices[1].message and parsed.choices[1].message.content or nil
+    if not pok or not parsed then return nil end
+    if provider == "anthropic" then
+        -- { content = { { type="text", text="..." } } }
+        if parsed.content and parsed.content[1] and parsed.content[1].text then
+            return parsed.content[1].text
+        end
+        if parsed.error then logger.warn("The Daily: Anthropic error:", parsed.error.message) end
+        return nil
+    else
+        if parsed.choices and parsed.choices[1] and parsed.choices[1].message then
+            return parsed.choices[1].message.content
+        end
+        return nil
+    end
 end
 
 -- ---------- build & open -----------------------------------------------------
