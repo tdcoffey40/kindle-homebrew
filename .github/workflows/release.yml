@@ -1,0 +1,54 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write   # needed to create the Release
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Package KOReader plugins
+        run: |
+          mkdir -p dist
+          for p in plugins/*.koplugin; do
+            [ -d "$p" ] || continue
+            name=$(basename "$p")
+            ( cd plugins && zip -rq "../dist/${name}.zip" "$name" )
+            echo "packaged $name"
+          done
+          ls -la dist
+
+      - name: Generate manifest
+        run: |
+          REPO="${{ github.repository }}" TAG="${{ steps.tag.outputs.tag }}" ./scripts/make-manifest.sh
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          gh release create "$TAG" dist/*.zip dist/manifest.txt \
+            --repo "${{ github.repository }}" \
+            --title "$TAG" \
+            --notes "Automated release $TAG. Install/update on-device with scripts/kindle-update.sh." \
+            || gh release upload "$TAG" dist/*.zip dist/manifest.txt --repo "${{ github.repository }}" --clobber

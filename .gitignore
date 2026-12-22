@@ -1,0 +1,8 @@
+# build outputs / local artifacts
+out/
+build/
+dist/
+*.log
+.DS_Store
+# device secrets never belong here
+**/config.lua

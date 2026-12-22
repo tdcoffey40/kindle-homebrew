@@ -1,0 +1,24 @@
+name: check
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  lua:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LuaJIT
+        run: sudo apt-get update && sudo apt-get install -y luajit
+      - name: Byte-compile all plugin Lua
+        run: |
+          fail=0
+          while IFS= read -r f; do
+            if luajit -bg "$f" /dev/null; then echo "OK  $f"; else echo "ERR $f"; fail=1; fi
+          done < <(find plugins -name '*.lua')
+          exit $fail
+      - name: Shell syntax
+        run: |
+          for s in scripts/*.sh; do sh -n "$s" && echo "OK  $s"; done

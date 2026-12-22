@@ -1,0 +1,3 @@
+# id	type	version	dist_glob	install_dir
+thedesk.koplugin	koplugin	0.1.0	thedesk.koplugin.zip	/mnt/us/koreader/plugins
+thedaily.koplugin	koplugin	0.1.0	thedaily.koplugin.zip	/mnt/us/koreader/plugins
