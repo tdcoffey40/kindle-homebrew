@@ -1,0 +1,11 @@
+name = "kindle-feed-proxy"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Optional: set a shared token so the Worker isn't an open proxy.
+#   wrangler secret put PROXY_TOKEN
+# Then the Kindle calls it with ?token=... (The Daily config: proxy_token).
+
+[observability]
+enabled = true

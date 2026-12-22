@@ -6,3 +6,6 @@ dist/
 .DS_Store
 # device secrets never belong here
 **/config.lua
+
+# node deps for Cloudflare workers
+node_modules/
