@@ -1,0 +1,18 @@
+name = "kindle-newsletter-bridge"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+# KV namespace that stores the parsed newsletter emails.
+# Create it once, then paste the returned id below:
+#   wrangler kv namespace create MAIL
+[[kv_namespaces]]
+binding = "MAIL"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+# Optional: gate /feed behind a shared token so the feed isn't public.
+#   wrangler secret put FEED_TOKEN
+# Then subscribe The Daily to https://<worker>/feed?token=...
+
+[observability]
+enabled = true

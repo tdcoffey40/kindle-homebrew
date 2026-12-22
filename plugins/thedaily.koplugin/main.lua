@@ -57,6 +57,11 @@ return {
     max_per_feed = 5,         -- articles per feed
     fetch_full   = true,      -- if a feed only gives a summary, fetch the page
 
+    -- OPTIONAL: offload article cleanup to your Cloudflare feed-proxy Worker.
+    -- Leave empty to fetch + extract on the device.
+    article_proxy = "",       -- e.g. "https://kindle-feed-proxy.<you>.workers.dev"
+    proxy_token   = "",       -- matches the Worker's PROXY_TOKEN secret, if set
+
     -- AI "columns": short generated pieces. Each gets the day's headlines as input.
     columns = {
         { title = "Editor's Brief", prompt = "You are the editor of a personal morning paper. "
@@ -119,6 +124,12 @@ end
 
 local function escape_html(s)
     return (tostring(s or ""):gsub("&","&amp;"):gsub("<","&lt;"):gsub(">","&gt;"))
+end
+
+local function url_escape(s)
+    return (tostring(s or ""):gsub("[^%w%-%_%.%~]", function(c)
+        return string.format("%%%02X", string.byte(c))
+    end))
 end
 
 -- crude readability fallback: pull the <body>, drop chrome, keep the rest.
@@ -262,6 +273,27 @@ local WMO = {
     [85]="Snow showers", [86]="Snow showers", [95]="Thunderstorm", [96]="Thunderstorm", [99]="Thunderstorm",
 }
 
+-- get an article body: via the Cloudflare proxy if configured, else fetch direct
+local function fetch_article(cfg, link)
+    if cfg.article_proxy and cfg.article_proxy ~= "" then
+        local ok, rapidjson = pcall(require, "rapidjson")
+        local base = cfg.article_proxy:gsub("/+$", "")
+        local url = base .. "/article?url=" .. url_escape(link)
+        if cfg.proxy_token and cfg.proxy_token ~= "" then
+            url = url .. "&token=" .. url_escape(cfg.proxy_token)
+        end
+        local resp = http_do{ url = url }
+        if resp and ok then
+            local pok, j = pcall(rapidjson.decode, resp)
+            if pok and j and j.html and #j.html > 0 then return j.html end
+        end
+        -- proxy failed; fall through to a direct fetch
+    end
+    local page = http_do{ url = link }
+    if page then return extract_readable(page) end
+    return nil
+end
+
 -- one city's line, e.g. "Springdale, AR — now 54°F, Overcast. Today 58°/41°F."
 local function weather_line(loc)
     if not loc or not loc.lat or not loc.lon then return nil end
@@ -322,11 +354,8 @@ function TheDaily:buildIssue(cfg)
                     local html = it.html
                     if (not html or #html < 400) and cfg.fetch_full ~= false and it.link ~= "" then
                         Trapper:info(string.format(_("%s — %s %d/%d"), sec.name or "", feed.name or "feed", j, #items))
-                        local page = http_do{ url = it.link }
-                        if page then
-                            local full = extract_readable(page)
-                            if full and #full > #(html or "") then html = full end
-                        end
+                        local full = fetch_article(cfg, it.link)
+                        if full and #full > #(html or "") then html = full end
                     end
                     total = total + 1
                     all_titles[#all_titles+1] = "[" .. (sec.name or "") .. "] " .. it.title

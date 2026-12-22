@@ -1,0 +1,18 @@
+name = "kindle-notes-sync"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+
+# Two-way sync of plain-text / Markdown notes between the Kindle and the cloud.
+# Every request needs an auth token (a Worker secret, not kept here):
+#   wrangler secret put SYNC_TOKEN
+# The Kindle sends it as:  Authorization: Bearer <SYNC_TOKEN>
+
+# Notes are stored in Workers KV. Create the namespace once, then paste the
+# returned id in below (replacing the placeholder):
+#   wrangler kv namespace create NOTES
+[[kv_namespaces]]
+binding = "NOTES"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+[observability]
+enabled = true

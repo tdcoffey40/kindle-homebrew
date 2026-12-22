@@ -137,6 +137,114 @@ function TheDesk:checkForUpdates()
     end)
 end
 
+-- ---------- notes sync (two-way, via Cloudflare notes-sync Worker) ----------
+
+local function http_req(method, url, body, headers)
+    local requester
+    if url:match("^https://") then
+        local ok, m = pcall(require, "ssl.https"); requester = ok and m or require("socket.http")
+    else
+        requester = require("socket.http")
+    end
+    local ltn12 = require("ltn12")
+    local chunks = {}
+    local req = { url = url, method = method, headers = headers or {}, sink = ltn12.sink.table(chunks) }
+    if body then
+        req.source = ltn12.source.string(body)
+        req.headers["content-length"] = tostring(#body)
+    end
+    local ok = pcall(function() return requester.request(req) end)
+    if not ok then return nil end
+    return table.concat(chunks)
+end
+
+-- config at /mnt/us/apps/thedesk/config.lua: return { notes_sync = { url=, token= } }
+function TheDesk:notesSyncConfig()
+    local path = APP_DIR .. "/config.lua"
+    if lfs.attributes(path, "mode") ~= "file" then
+        ensure_dir(APP_DIR)
+        local f = io.open(path, "w")
+        if f then
+            f:write('-- The Desk config. Edit over USB.\nreturn {\n'
+                .. '    notes_sync = {\n'
+                .. '        url   = "",  -- e.g. "https://kindle-notes-sync.<you>.workers.dev"\n'
+                .. '        token = "",  -- the Worker\'s SYNC_TOKEN\n'
+                .. '    },\n}\n')
+            f:close()
+        end
+        return nil, path
+    end
+    local ok, cfg = pcall(dofile, path)
+    if ok and type(cfg) == "table" then return cfg.notes_sync, path end
+    return nil, path
+end
+
+function TheDesk:syncNotes()
+    local ns, path = self:notesSyncConfig()
+    if not ns or not ns.url or ns.url == "" then
+        UIManager:show(InfoMessage:new{ text = string.format(
+            _("Set your notes-sync URL + token in:\n%s"), path) })
+        return
+    end
+    local NetworkMgr = require("ui/network/manager")
+    NetworkMgr:runWhenOnline(function()
+        local Trapper = require("ui/trapper")
+        Trapper:wrap(function()
+            Trapper:info(_("Syncing notes…"))
+            local okj, rapidjson = pcall(require, "rapidjson")
+            if not okj then
+                Trapper:reset()
+                UIManager:show(InfoMessage:new{ text = _("rapidjson unavailable.") }); return
+            end
+            ensure_dir(NOTES_DIR)
+            local base = ns.url:gsub("/+$", "")
+            local hdr = { ["authorization"] = "Bearer " .. (ns.token or ""),
+                          ["content-type"] = "application/json" }
+
+            -- gather local notes
+            local local_notes = {}
+            for fname in lfs.dir(NOTES_DIR) do
+                if fname:match("%.md$") or fname:match("%.txt$") then
+                    local p = NOTES_DIR .. "/" .. fname
+                    local mt = lfs.attributes(p, "modification") or 0
+                    local fh = io.open(p, "r"); local txt = fh and fh:read("*a") or ""; if fh then fh:close() end
+                    local_notes[#local_notes+1] = { id = fname, text = txt, mtime = mt * 1000, deleted = false }
+                end
+            end
+
+            -- push everything (Worker keeps the newer by mtime)
+            local pbody = rapidjson.encode({ notes = local_notes })
+            http_req("POST", base .. "/push", pbody, hdr)
+
+            -- pull changes since our last sync and apply (LWW by mtime)
+            local s = self:settings(); local since = s:readSetting("notes_last_sync") or 0
+            local resp = http_req("GET", base .. "/pull?since=" .. tostring(since), nil, hdr)
+            local applied = 0
+            if resp then
+                local pok, j = pcall(rapidjson.decode, resp)
+                if pok and j and j.notes then
+                    for _idx, n in ipairs(j.notes) do
+                        if n.id then
+                            local p = NOTES_DIR .. "/" .. n.id
+                            local local_mt = (lfs.attributes(p, "modification") or 0) * 1000
+                            if n.deleted then
+                                if lfs.attributes(p, "mode") then os.remove(p); applied = applied + 1 end
+                            elseif (n.mtime or 0) > local_mt then
+                                local fh = io.open(p, "w")
+                                if fh then fh:write(n.text or ""); fh:close(); applied = applied + 1 end
+                            end
+                        end
+                    end
+                    if j.now then s:saveSetting("notes_last_sync", j.now); s:flush() end
+                end
+            end
+            Trapper:reset()
+            UIManager:show(InfoMessage:new{ text = string.format(
+                _("Notes synced.\n%d pushed · %d updated here."), #local_notes, applied) })
+        end)
+    end)
+end
+
 -- ---------- file browsers ---------------------------------------------------
 
 local function open_folder(path)
@@ -177,6 +285,10 @@ function TheDesk:tileDefs()
             self:closeDesk(); self:newNote() end },
         { glyph = "📓", title = _("Notes"), action = function()
             self:closeDesk(); open_folder(NOTES_DIR) end },
+        { glyph = "☁", title = _("Sync notes"), action = function()
+            self:closeDesk(); self:syncNotes() end },
+        { glyph = "📅", title = _("Calendar"), action = function()
+            self:fire("ShowCalendar", _("The Calendar plugin isn't installed.")) end },
         { glyph = "📚", title = _("Library"), action = function()
             self:closeDesk(); open_folder(DOCS_DIR) end },
         { glyph = "🔄", title = _("Updates"), action = function()
