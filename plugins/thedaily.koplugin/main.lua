@@ -180,6 +180,13 @@ local function http_do(opts)
     local req = { url=opts.url, method=opts.method or "GET", headers=opts.headers,
                   sink=ltn12.sink.table(chunks) }
     if opts.body then req.source = ltn12.source.string(opts.body) end
+    if opts.url:match("^https://") then
+        -- The Kindle's old luasec defaults to an outdated TLS protocol and strict
+        -- cert verification (which also fails when the device clock is off), so
+        -- api.anthropic.com rejects the handshake. Force modern negotiation and
+        -- skip verification to make HTTPS reachable from the device.
+        req.protocol = "any"; req.options = "all"; req.verify = "none"
+    end
     local ok, code = requester.request(req)
     if not ok then return nil, tostring(code) end
     return table.concat(chunks), code
