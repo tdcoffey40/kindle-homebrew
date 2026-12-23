@@ -46,6 +46,21 @@ local APP_DIR     = "/mnt/us/apps/planner"
 local DAYS_DIR    = APP_DIR .. "/days"
 local AGENDA_CACHE = APP_DIR .. "/agenda_cache.json"
 local CAL_CONFIG  = "/mnt/us/apps/calendar/config.lua"
+local THEDAILY_CONFIG = "/mnt/us/apps/thedaily/config.lua"  -- reused for weather location
+-- Sleep screen: a one-image folder KOReader shows as a "random_image" screensaver.
+local LOCK_DIR    = APP_DIR .. "/lockscreen"
+local LOCK_IMG    = LOCK_DIR .. "/today.png"
+
+-- Open-Meteo weather_code -> short label
+local WX_CODE = {
+    [0]="Clear", [1]="Mainly clear", [2]="Partly cloudy", [3]="Overcast",
+    [45]="Fog", [48]="Fog", [51]="Drizzle", [53]="Drizzle", [55]="Drizzle",
+    [61]="Rain", [63]="Rain", [65]="Heavy rain", [66]="Freezing rain", [67]="Freezing rain",
+    [71]="Snow", [73]="Snow", [75]="Heavy snow", [77]="Snow grains",
+    [80]="Showers", [81]="Showers", [82]="Heavy showers",
+    [85]="Snow showers", [86]="Snow showers", [95]="Thunderstorm",
+    [96]="Thunderstorm", [99]="Thunderstorm",
+}
 
 local MAX_TASKS_SHOWN = 10   -- keep the dashboard within a screen
 local MAX_AGENDA_SHOWN = 8
@@ -95,6 +110,11 @@ local function http_do(opts)
     local req = { url = opts.url, method = opts.method or "GET", headers = opts.headers,
                   sink = ltn12.sink.table(chunks) }
     if opts.body then req.source = ltn12.source.string(opts.body) end
+    if opts.url:match("^https://") then
+        -- Kindle's old luasec defaults to an outdated TLS protocol + strict cert
+        -- verify (also fails when the clock is off); force modern negotiation.
+        req.protocol = "any"; req.options = "all"; req.verify = "none"
+    end
     local ok, code = requester.request(req)
     if not ok then return nil, tostring(code) end
     return table.concat(chunks), code
@@ -186,6 +206,17 @@ local function load_calendar_config()
     return nil
 end
 
+-- first configured location from The Daily (for weather); nil if none
+local function first_location()
+    if lfs.attributes(THEDAILY_CONFIG, "mode") ~= "file" then return nil end
+    local chunk = loadfile(THEDAILY_CONFIG); if not chunk then return nil end
+    local ok, cfg = pcall(chunk)
+    if ok and type(cfg) == "table" and type(cfg.locations) == "table" then
+        return cfg.locations[1]
+    end
+    return nil
+end
+
 -- ---------- per-day data -----------------------------------------------------
 
 local function blank_day()
@@ -242,6 +273,7 @@ function Planner:loadAgendaCache()
     if cached and type(cached.events) == "table" then
         self.agenda = cached.events
         self.agenda_fetched = cached.fetched_at
+        self.weather_text = cached.weather_text
     else
         self.agenda = self.agenda or {}
     end
@@ -249,8 +281,30 @@ end
 
 function Planner:saveAgendaCache(events)
     mkdir_p(APP_DIR)
-    local s = json_encode({ fetched_at = os.time(), events = events })
+    local s = json_encode({ fetched_at = os.time(), events = events,
+                            weather_text = self.weather_text })
     if s then write_file(AGENDA_CACHE, s) end
+end
+
+-- fetch current conditions from Open-Meteo (no key) for The Daily's first location
+function Planner:fetchWeather()
+    local loc = first_location()
+    if not loc or not loc.lat or not loc.lon then return end
+    local url = string.format(
+        "https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
+        .. "&current=temperature_2m,weather_code&temperature_unit=fahrenheit&timezone=auto",
+        tostring(loc.lat), tostring(loc.lon))
+    local body = http_do{ url = url }
+    if not body then return end
+    local j = json_decode(body)
+    if j and j.current and j.current.temperature_2m then
+        local temp = math.floor(j.current.temperature_2m + 0.5)
+        local desc = WX_CODE[j.current.weather_code or -1]
+        local place = loc.name or ""
+        self.weather_text = string.format("%s%d\xC2\xB0F%s",
+            place ~= "" and (place .. "  ") or "", temp,
+            desc and ("  " .. desc) or "")
+    end
 end
 
 -- upcoming events from a flat list, today onward, soonest first, capped
@@ -298,10 +352,13 @@ function Planner:fetchAgenda()
             local upcoming = upcoming_from(all, MAX_AGENDA_SHOWN)
             self.agenda = upcoming
             self.agenda_fetched = os.time()
+            Trapper:info(_("Fetching weather…"))
+            pcall(function() self:fetchWeather() end)
             self:saveAgendaCache(upcoming)
             Trapper:reset()
             logger.info("Planner: agenda refreshed,", #upcoming, "upcoming events")
             self:refreshView()
+            pcall(function() self:renderLockImage(LOCK_IMG) end)
         end)
     end)
 end
@@ -330,6 +387,110 @@ function Planner:agendaLines()
         lines[#lines + 1] = string.format("%s%-8s %s", day_prefix, when, e.summary or "")
     end
     return table.concat(lines, "\n")
+end
+
+-- ---------- sleep screen (rendered on each sleep) ---------------------------
+
+-- Is the Planner sleep screen currently the device screensaver?
+function Planner:isLockEnabled()
+    return G_reader_settings
+        and G_reader_settings:readSetting("screensaver_type") == "random_image"
+        and G_reader_settings:readSetting("screensaver_dir") == LOCK_DIR
+end
+
+function Planner:enableLock()
+    mkdir_p(LOCK_DIR)
+    G_reader_settings:saveSetting("screensaver_type", "random_image")
+    G_reader_settings:saveSetting("screensaver_dir", LOCK_DIR)
+    G_reader_settings:saveSetting("screensaver_stretch_images", false)
+    G_reader_settings:saveSetting("screensaver_img_background", "white")
+    G_reader_settings:saveSetting("screensaver_show_message", false)
+    G_reader_settings:flush()
+    pcall(function() self:renderLockImage(LOCK_IMG) end)
+end
+
+function Planner:disableLock()
+    G_reader_settings:saveSetting("screensaver_type", "disable")
+    G_reader_settings:flush()
+end
+
+-- Compose the dashboard into an offscreen buffer and write it as the lock PNG.
+-- Uses only local/cached data (no network) so it is safe to call during suspend.
+function Planner:renderLockImage(path)
+    if not self.data then self:loadDay() end
+    if not self.agenda then self:loadAgendaCache() end
+    mkdir_p(LOCK_DIR)
+
+    local w, h = Screen:getWidth(), Screen:getHeight()
+    local margin = Screen:scaleBySize(44)
+    local inner = w - 2 * margin
+    local VG = VerticalGroup:new{ align = "left" }
+    local function sp(px) table.insert(VG, VerticalSpan:new{ width = Screen:scaleBySize(px) }) end
+    local function line(text, size, bold, gray)
+        table.insert(VG, TextBoxWidget:new{
+            text = text, face = Font:getFace("cfont", size), bold = bold or false,
+            width = inner, alignment = "left",
+            fgcolor = gray and Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_BLACK })
+    end
+
+    line(os.date("%A"), 40, true)
+    line(os.date("%B %d, %Y"), 22, false, true)
+    if self.weather_text and self.weather_text ~= "" then sp(6); line(self.weather_text, 22, false) end
+    sp(26)
+
+    line(_("Big Rocks"), 20, true, true); sp(6)
+    for ri = 1, 3 do
+        local r = self.data.rocks[ri] or { text = "", done = false }
+        local has = (r.text or ""):gsub("%s", "") ~= ""
+        line((r.done and "[x]  " or "[ ]  ") .. (has and r.text or "—"), 25, false)
+        sp(5)
+    end
+    sp(18)
+
+    local tasks = self.data.tasks or {}
+    if #tasks > 0 then
+        line(_("Checklist"), 20, true, true); sp(6)
+        for ti = 1, math.min(#tasks, MAX_TASKS_SHOWN) do
+            local t = tasks[ti]
+            line((t.done and "[x]  " or "[ ]  ") .. (t.text or ""), 22, false); sp(3)
+        end
+        if #tasks > MAX_TASKS_SHOWN then
+            line(string.format(_("…and %d more"), #tasks - MAX_TASKS_SHOWN), 16, false, true)
+        end
+        sp(18)
+    end
+
+    line(_("Today & Upcoming"), 20, true, true); sp(6)
+    line(self:agendaLines(), 21, false)
+
+    local notes = (self.data.notes or ""):gsub("%s+", " "):gsub("^%s+", "")
+    if notes ~= "" then
+        sp(18); line(_("Notes"), 20, true, true); sp(6)
+        if #notes > 260 then notes = notes:sub(1, 260) .. "…" end
+        line(notes, 20, false)
+    end
+
+    local frame = FrameContainer:new{
+        width = w, height = h, background = Blitbuffer.COLOR_WHITE,
+        bordersize = 0, padding = margin, margin = 0, VG }
+
+    local ok = false
+    local bb = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
+    if bb then
+        bb:fill(Blitbuffer.COLOR_WHITE)
+        pcall(function() frame:paintTo(bb, 0, 0) end)
+        if bb.writePNG then ok = pcall(function() bb:writePNG(path) end) end
+        pcall(function() bb:free() end)
+    end
+    pcall(function() frame:free() end)
+    return ok
+end
+
+-- Rebuild the sleep image on every suspend (only when enabled).
+function Planner:onSuspend()
+    if self:isLockEnabled() then
+        pcall(function() self:renderLockImage(LOCK_IMG) end)
+    end
 end
 
 -- ---------- editors ----------------------------------------------------------
@@ -474,6 +635,8 @@ end
 
 function Planner:closeView()
     if self.view then UIManager:close(self.view); self.view = nil end
+    -- keep the sleep screen current with any edits just made
+    if self:isLockEnabled() then pcall(function() self:renderLockImage(LOCK_IMG) end) end
     -- return to The Desk home screen (falls through to file manager if not installed)
     UIManager:nextTick(function()
         UIManager:broadcastEvent(Event:new("ShowTheDesk"))
@@ -650,8 +813,35 @@ function Planner:addToMainMenu(menu_items)
     menu_items.planner = {
         text = _("Planner"),
         sorting_hint = "tools",
-        callback = function() self:openPlanner() end,
+        sub_item_table = {
+            {
+                text = _("Open Planner"),
+                callback = function() self:openPlanner() end,
+            },
+            {
+                text = _("Show today's plan as sleep screen"),
+                checked_func = function() return self:isLockEnabled() end,
+                callback = function()
+                    if self:isLockEnabled() then
+                        self:disableLock()
+                        UIManager:show(InfoMessage:new{ text = _("Sleep screen turned off.") })
+                    else
+                        self:enableLock()
+                        UIManager:show(InfoMessage:new{ text = _(
+                            "Your plan will show when the Kindle sleeps, refreshed each time.") })
+                    end
+                end,
+            },
+        },
     }
+end
+
+-- The Desk's Sleep tile asks us to refresh the sleep image just before suspend.
+function Planner:onPlannerRenderLock()
+    if self:isLockEnabled() then
+        pcall(function() self:renderLockImage(LOCK_IMG) end)
+    end
+    return true
 end
 
 function Planner:onPlannerOpen()

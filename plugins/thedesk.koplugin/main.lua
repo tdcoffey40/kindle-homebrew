@@ -304,6 +304,12 @@ function TheDesk:tileDefs()
             self:closeDesk(); open_folder(DOCS_DIR) end },
         { title = _("Updates"), action = function()
             self:closeDesk(); self:checkForUpdates() end },
+        { title = _("Sleep"), action = function()
+            self:closeDesk()
+            -- refresh the Planner sleep screen (if enabled), then suspend the device
+            UIManager:broadcastEvent(Event:new("PlannerRenderLock"))
+            UIManager:broadcastEvent(Event:new("RequestSuspend"))
+        end },
         { title = (at_startup and _("Home: ON") or _("Home: OFF")), action = function()
             local s = self:settings(); s:toggle("at_startup"); s:flush()
             self:closeDesk(); self:openDesk()  -- reopen so the label reflects the new state
