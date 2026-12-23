@@ -40,18 +40,40 @@ return {
         { name = "Politics", feeds = {
             { name = "NPR Politics", url = "https://feeds.npr.org/1014/rss.xml" },
         }},
+        -- Tech & startups
         { name = "Technology", feeds = {
             { name = "Ars Technica", url = "https://feeds.arstechnica.com/arstechnica/index" },
             { name = "The Verge",    url = "https://www.theverge.com/rss/index.xml" },
+            { name = "Hacker News",  url = "https://hnrss.org/frontpage" },
+            { name = "TechCrunch",   url = "https://techcrunch.com/feed/" },
         }},
         { name = "Business", feeds = {
             { name = "NPR Business", url = "https://feeds.npr.org/1006/rss.xml" },
         }},
+        -- Finance & markets
         { name = "Finance", feeds = {
-            { name = "MarketWatch", url = "https://feeds.content.dowjones.io/public/rss/mw_topstories" },
+            { name = "MarketWatch",  url = "https://feeds.content.dowjones.io/public/rss/mw_topstories" },
+            { name = "NPR Economy",  url = "https://feeds.npr.org/1017/rss.xml" },
         }},
         { name = "Retail", feeds = {
             { name = "Retail Dive", url = "https://www.retaildive.com/feeds/news/" },
+        }},
+        -- Science & health
+        { name = "Science & Health", feeds = {
+            { name = "Quanta",        url = "https://api.quantamagazine.org/feed/" },
+            { name = "Ars Science",   url = "https://feeds.arstechnica.com/arstechnica/science" },
+            { name = "ScienceDaily",  url = "https://www.sciencedaily.com/rss/top.xml" },
+            { name = "NPR Health",    url = "https://feeds.npr.org/1128/rss.xml" },
+        }},
+        -- World
+        { name = "World", feeds = {
+            { name = "NPR World", url = "https://feeds.npr.org/1004/rss.xml" },
+            { name = "BBC World", url = "https://feeds.bbci.co.uk/news/world/rss.xml" },
+        }},
+        -- Local — Northwest Arkansas
+        { name = "NW Arkansas", feeds = {
+            { name = "Arkansas Advocate", url = "https://arkansasadvocate.com/feed/" },
+            { name = "NWA Homepage",      url = "https://www.nwahomepage.com/feed/" },
         }},
     },
     max_per_feed = 5,         -- articles per feed
@@ -388,11 +410,11 @@ function TheDaily:buildIssue(cfg)
 
     -- contents + bodies, grouped by section
     local toc, bodies = {}, {}
-    for _, sec in ipairs(grouped) do
+    for _si, sec in ipairs(grouped) do
         if #sec.articles > 0 then
             toc[#toc+1] = "<li><b>" .. escape_html(sec.name) .. "</b><ul>"
             bodies[#bodies+1] = '<h2 style="border-bottom:2px solid #000;">' .. escape_html(sec.name) .. "</h2>"
-            for _, a in ipairs(sec.articles) do
+            for _ai, a in ipairs(sec.articles) do
                 local anchor = "a" .. a.n
                 toc[#toc+1] = string.format('<li><a href="#%s">%s</a> <small>— %s</small></li>',
                     anchor, escape_html(a.title), escape_html(a.source))

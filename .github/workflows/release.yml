@@ -36,6 +36,11 @@ jobs:
             ( cd plugins && zip -rq "../dist/${name}.zip" "$name" )
             echo "packaged $name"
           done
+          # Ship KOReader user patches (single .lua files) as-is.
+          if ls patches/*.lua >/dev/null 2>&1; then
+            cp patches/*.lua dist/
+            echo "staged patches: $(ls patches/*.lua)"
+          fi
           ls -la dist
 
       - name: Generate manifest
@@ -47,8 +52,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.tag.outputs.tag }}"
-          gh release create "$TAG" dist/*.zip dist/manifest.txt \
+          gh release create "$TAG" dist/*.zip dist/*.lua dist/manifest.txt \
             --repo "${{ github.repository }}" \
             --title "$TAG" \
             --notes "Automated release $TAG. Install/update on-device with scripts/kindle-update.sh." \
-            || gh release upload "$TAG" dist/*.zip dist/manifest.txt --repo "${{ github.repository }}" --clobber
+            || gh release upload "$TAG" dist/*.zip dist/*.lua dist/manifest.txt --repo "${{ github.repository }}" --clobber

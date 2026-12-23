@@ -66,6 +66,11 @@ function TheDesk:settings()
     if not self._settings then
         ensure_dir(APP_DIR)
         self._settings = LuaSettings:open(APP_DIR .. "/settings.lua")
+        -- Default the home launcher ON the first time, so The Desk acts as home.
+        if self._settings:readSetting("at_startup") == nil then
+            self._settings:saveSetting("at_startup", true)
+            self._settings:flush()
+        end
     end
     return self._settings
 end
@@ -271,8 +276,11 @@ end
 function TheDesk:tileDefs()
     local at_startup = self:settings():isTrue("at_startup")
     return {
+        -- Custom apps first
         { glyph = "📰", title = _("The Daily"), action = function()
             self:fire("GenerateTheDaily", _("The Daily plugin isn't installed.")) end },
+        { glyph = "🗓️", title = _("Planner"), action = function()
+            self:fire("PlannerOpen", _("The Planner plugin isn't installed.")) end },
         { glyph = "📖", title = _("Bible"), action = function()
             self:fire("BibleRead", _("The Bible plugin isn't installed.")) end },
         { glyph = "🕯️", title = _("Lectio"), action = function()
@@ -281,14 +289,17 @@ function TheDesk:tileDefs()
             self:fire("WorkoutOpen", _("The Workout plugin isn't installed.")) end },
         { glyph = "🧩", title = _("Crossword"), action = function()
             self:fire("ShowCrossword", _("The Crossword plugin isn't installed.")) end },
+        { glyph = "✏️", title = _("Sketch"), action = function()
+            self:fire("SketchOpen", _("The Sketch plugin isn't installed.")) end },
+        { glyph = "📅", title = _("Calendar"), action = function()
+            self:fire("ShowCalendar", _("The Calendar plugin isn't installed.")) end },
+        -- Notes + utilities
         { glyph = "✍️", title = _("New note"), action = function()
             self:closeDesk(); self:newNote() end },
         { glyph = "📓", title = _("Notes"), action = function()
             self:closeDesk(); open_folder(NOTES_DIR) end },
         { glyph = "☁", title = _("Sync notes"), action = function()
             self:closeDesk(); self:syncNotes() end },
-        { glyph = "📅", title = _("Calendar"), action = function()
-            self:fire("ShowCalendar", _("The Calendar plugin isn't installed.")) end },
         { glyph = "📚", title = _("Library"), action = function()
             self:closeDesk(); open_folder(DOCS_DIR) end },
         { glyph = "🔄", title = _("Updates"), action = function()

@@ -5,17 +5,19 @@ Parses .ipuz (JSON) puzzles: dimensions, solution/blocks, and Across/Down clues.
 Loads any *.ipuz from /mnt/us/documents/Crosswords and ships a built-in 5x5
 sample so it is playable with zero files.
 
-Interaction (finger touch only):
-  - Tap an open cell to select it. Tapping the selected cell toggles the
-    Across/Down direction. Selecting a cell opens the on-screen keyboard
-    (a one-letter InputDialog) and, on OK, stores the letter and advances to
-    the next cell of the current word so you can type a run of letters.
-  - Buttons: direction toggle, Check (thick border on wrong cells),
-    Reveal (fill the selected cell), Clear, and More (pick puzzle / save / help).
+Interaction (finger touch only — NO reliance on the system virtual keyboard):
+  - Tap an open cell to select it (the cell is shaded dark; the rest of the
+    current word is shaded light). Tapping the already-selected cell toggles
+    the Across/Down direction.
+  - An on-screen A–Z letter panel of tappable Buttons sits under the grid.
+    Tapping a letter writes it into the selected cell and auto-advances to the
+    next cell of the current word. "⌫ Back", "Skip", "Erase" and the direction
+    toggle are Buttons too, so KOReader routes every tap for us — no virtual
+    keyboard, which is the most robust approach on e-ink.
+  - Action buttons: Check (thick border on wrong cells), Reveal (fill the
+    selected cell), Clear, and More (pick puzzle / save / help / close).
 
 Progress is saved per puzzle to /mnt/us/apps/crossword/progress/<id>.json.
-
-.puz (binary) import is a TODO — see the notes at the bottom of this file.
 --]]--
 
 local Button          = require("ui/widget/button")
@@ -29,7 +31,6 @@ local HorizontalGroup = require("ui/widget/horizontalgroup")
 local HorizontalSpan  = require("ui/widget/horizontalspan")
 local InfoMessage     = require("ui/widget/infomessage")
 local InputContainer  = require("ui/widget/container/inputcontainer")
-local InputDialog     = require("ui/widget/inputdialog")
 local LeftContainer   = require("ui/widget/container/leftcontainer")
 local Menu            = require("ui/widget/menu")
 local OverlapGroup    = require("ui/widget/overlapgroup")
@@ -48,6 +49,11 @@ local _               = require("gettext")
 local CROSS_DIR    = "/mnt/us/documents/Crosswords"
 local APP_DIR      = "/mnt/us/apps/crossword"
 local PROGRESS_DIR = APP_DIR .. "/progress"
+
+-- Hard safety cap on puzzle size: anything bigger than this would build too
+-- many nested widgets and could exhaust memory on a 512 MB device.
+local MAX_DIM   = 40          -- max width or height
+local MAX_CELLS = 1024        -- max width * height
 
 -- ============================================================================
 -- fs helpers
@@ -75,8 +81,10 @@ local function write_file(p,d) local f=io.open(p,"w"); if not f then return fals
 local Puzzle = {}
 
 function Puzzle.is_block(p, r, c)
+    if not p then return true end
     if r < 1 or c < 1 or r > p.height or c > p.width then return true end
-    return p.block[r] and p.block[r][c] == true
+    local row = p.block and p.block[r]
+    return row and row[c] == true or false
 end
 
 -- Standard numbering: a cell is numbered if it starts an Across and/or a Down
@@ -114,7 +122,7 @@ function Puzzle.word(p, r, c, dir)
     if not p._number then Puzzle.numbering(p) end
     local dr, dc = 0, 1
     if dir == "down" then dr, dc = 1, 0 end
-    -- walk back to the start
+    -- walk back to the start (is_block is true past the edges, so this stops)
     local sr, sc = r, c
     while not Puzzle.is_block(p, sr - dr, sc - dc) do sr, sc = sr - dr, sc - dc end
     local cells = {}
@@ -122,6 +130,7 @@ function Puzzle.word(p, r, c, dir)
     while not Puzzle.is_block(p, cr, cc) do
         cells[#cells + 1] = { r = cr, c = cc }
         cr, cc = cr + dr, cc + dc
+        if #cells > p.width + p.height then break end  -- paranoia: never loop forever
     end
     return cells, (p._number[sr] and p._number[sr][sc])
 end
@@ -146,7 +155,6 @@ end
 local function ipuz_cell_is_block(v, block_char)
     if type(v) == "string" then return v == block_char end
     if type(v) == "table" then
-        -- {cell="#"} or {value="#"} style
         if v.cell == block_char or v.value == block_char then return true end
     end
     return false
@@ -176,7 +184,7 @@ local function ipuz_clue_entry(entry)
     end
     if type(text) == "table" then                 -- clue split across fragments
         local parts = {}
-        for _, t in ipairs(text) do parts[#parts + 1] = tostring(t) end
+        for _frag_i = 1, #text do parts[#parts + 1] = tostring(text[_frag_i]) end
         text = table.concat(parts, " ")
     end
     if text ~= nil then text = tostring(text) end
@@ -185,8 +193,9 @@ end
 
 local function ipuz_clue_group(clues, ...)
     -- clue group keys vary in case; try several.
-    for _, k in ipairs({ ... }) do
-        if clues[k] then return clues[k] end
+    local keys = { ... }
+    for _k_i = 1, #keys do
+        if clues[keys[_k_i]] then return clues[keys[_k_i]] end
     end
     return nil
 end
@@ -198,6 +207,10 @@ function Puzzle.from_ipuz(ipuz)
     if type(dim) ~= "table" then return nil, "missing dimensions" end
     local w, h = tonumber(dim.width), tonumber(dim.height)
     if not w or not h or w < 1 or h < 1 then return nil, "bad dimensions" end
+    w, h = math.floor(w), math.floor(h)
+    if w > MAX_DIM or h > MAX_DIM or (w * h) > MAX_CELLS then
+        return nil, string.format("puzzle too large (%dx%d)", w, h)
+    end
 
     local block_char = ipuz.block or "#"
     local grid   = ipuz.puzzle
@@ -211,11 +224,11 @@ function Puzzle.from_ipuz(ipuz)
     local have_solution = false
     for r = 1, h do
         p.block[r], p.solution[r] = {}, {}
-        local grow = grid and grid[r]
-        local srow = sol and sol[r]
+        local grow = type(grid) == "table" and grid[r]
+        local srow = type(sol) == "table" and sol[r]
         for c = 1, w do
-            local gv = grow and grow[c]
-            local sv = srow and srow[c]
+            local gv = type(grow) == "table" and grow[c] or nil
+            local sv = type(srow) == "table" and srow[c] or nil
             local is_block = ipuz_cell_is_block(gv, block_char)
                           or ipuz_cell_is_block(sv, block_char)
             if is_block then
@@ -231,18 +244,18 @@ function Puzzle.from_ipuz(ipuz)
     end
     if not have_solution then p.solution = nil end
 
-    local clues = ipuz.clues or {}
+    local clues = type(ipuz.clues) == "table" and ipuz.clues or {}
     local across = ipuz_clue_group(clues, "Across", "across", "ACROSS")
     local down   = ipuz_clue_group(clues, "Down", "down", "DOWN")
     if type(across) == "table" then
-        for _, e in ipairs(across) do
-            local num, text = ipuz_clue_entry(e)
+        for _ac_i = 1, #across do
+            local num, text = ipuz_clue_entry(across[_ac_i])
             if num and text then p.across[num] = text end
         end
     end
     if type(down) == "table" then
-        for _, e in ipairs(down) do
-            local num, text = ipuz_clue_entry(e)
+        for _dn_i = 1, #down do
+            local num, text = ipuz_clue_entry(down[_dn_i])
             if num and text then p.down[num] = text end
         end
     end
@@ -312,16 +325,21 @@ function GridWidget:_cell(r, c)
         }
     end
 
-    -- background: selected cell is shaded, rest white
+    -- background: selected cell dark, rest of the active word light, else white
+    local bg = Blitbuffer.COLOR_WHITE
+    if self.sel_r == r and self.sel_c == c then
+        bg = Blitbuffer.COLOR_GRAY
+    elseif self.word and self.word[r] and self.word[r][c] then
+        bg = Blitbuffer.COLOR_LIGHT_GRAY
+    end
+    -- selected cell or wrong cells (after Check) get a thick border
     local selected = (self.sel_r == r and self.sel_c == c)
-    local bg = selected and Blitbuffer.COLOR_LIGHT_GRAY or Blitbuffer.COLOR_WHITE
-    -- wrong cells (after Check) get a thick border
-    local border = (self.wrong[r] and self.wrong[r][c])
-        and Screen:scaleBySize(3) or Screen:scaleBySize(1)
+    local wrong = self.wrong and self.wrong[r] and self.wrong[r][c]
+    local border = (selected or wrong) and Screen:scaleBySize(3) or Screen:scaleBySize(1)
 
-    local letter = (self.state[r] and self.state[r][c]) or ""
+    local letter = (self.state and self.state[r] and self.state[r][c]) or ""
     local letter_face = Font:getFace("cfont", math.max(14, math.floor(cell * 0.42)))
-    local inner = cell - 2 * border
+    local inner = math.max(1, cell - 2 * border)
 
     local letter_w = CenterContainer:new{
         dimen = Geom:new{ w = inner, h = inner },
@@ -330,13 +348,13 @@ function GridWidget:_cell(r, c)
     }
 
     local overlay = { dimen = Geom:new{ w = inner, h = inner }, letter_w }
-    local num = self._number[r] and self._number[r][c]
+    local num = self._number and self._number[r] and self._number[r][c]
     if num then
         local num_face = Font:getFace("cfont", math.max(10, math.floor(cell * 0.20)))
         overlay[#overlay + 1] = FrameContainer:new{
             bordersize = 0, margin = 0,
             padding = Screen:scaleBySize(2),
-            background = Blitbuffer.COLOR_WHITE,
+            background = bg,
             TextWidget:new{ text = tostring(num), face = num_face,
                             fgcolor = Blitbuffer.COLOR_BLACK },
         }
@@ -369,16 +387,13 @@ function GridWidget:_build()
     }
 end
 
-function GridWidget:rebuild()
-    self[1] = self:_build()
-end
-
 function GridWidget:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
     InputContainer.paintTo(self, bb, x, y)
 end
 
-function GridWidget:onTap(_, ges)
+function GridWidget:onTap(_arg, ges)
+    if not ges or not ges.pos or not self.cell or self.cell <= 0 then return false end
     local lx = ges.pos.x - self.dimen.x
     local ly = ges.pos.y - self.dimen.y
     if lx < 0 or ly < 0 or lx >= self.grid_w or ly >= self.grid_h then return false end
@@ -404,39 +419,36 @@ function CrosswordView:init()
     self.state = {}        -- user letters
     self.wrong = {}        -- wrong-cell marks (after Check)
     for r = 1, self.puzzle.height do self.state[r] = {} end
-    Puzzle.numbering(self.puzzle)
-    self:loadProgress()
+    pcall(function() Puzzle.numbering(self.puzzle) end)
+    pcall(function() self:loadProgress() end)
 
     self.screen_w = Screen:getWidth()
     self.screen_h = Screen:getHeight()
-    self.pad      = Screen:scaleBySize(8)
-    self.title_h  = Screen:scaleBySize(44)
-    self.clue_h   = Screen:scaleBySize(74)
-    self.btn_h    = Screen:scaleBySize(68)
-    self.gap      = Screen:scaleBySize(6)
+    self.pad      = Screen:scaleBySize(6)
+    self.title_h  = Screen:scaleBySize(38)
+    self.clue_h   = Screen:scaleBySize(58)
+    self.gap      = Screen:scaleBySize(5)
+
+    -- on-screen keyboard geometry
+    self.key_h    = Screen:scaleBySize(52)   -- letter buttons
+    self.ctrl_h   = Screen:scaleBySize(54)   -- control/action buttons
+    self.key_gap  = Screen:scaleBySize(5)
+    -- 4 letter rows + 1 control row + 1 action row + gaps
+    local panel_h = 4 * self.key_h + 2 * self.ctrl_h + 6 * self.key_gap
+    self.panel_h  = panel_h
 
     local avail_w = self.screen_w - 2 * self.pad
-    local avail_h = self.screen_h - self.title_h - self.clue_h - self.btn_h
-                    - 2 * self.pad - 3 * self.gap
+    local avail_h = self.screen_h - self.title_h - self.clue_h - self.panel_h
+                    - 2 * self.pad - 4 * self.gap
+    if avail_h < Screen:scaleBySize(60) then avail_h = Screen:scaleBySize(60) end
     self.cell = math.floor(math.min(avail_w / self.puzzle.width,
                                     avail_h / self.puzzle.height))
-    if self.cell < 1 then self.cell = 1 end
+    if self.cell < 8 then self.cell = 8 end
     self.grid_w = self.cell * self.puzzle.width
     self.grid_h = self.cell * self.puzzle.height
 
     -- pick a sensible initial selection: first numbered open cell
     if not self.sel_r then self:selectFirst() end
-
-    self.grid = GridWidget:new{
-        puzzle  = self.puzzle,
-        state   = self.state,
-        wrong   = self.wrong,
-        cell    = self.cell,
-        grid_w  = self.grid_w,
-        grid_h  = self.grid_h,
-        sel_r   = self.sel_r, sel_c = self.sel_c,
-        on_cell_tap = function(r, c) self:onCellTap(r, c) end,
-    }
 
     self[1] = self:_build()
 end
@@ -454,19 +466,40 @@ function CrosswordView:selectFirst()
     end
 end
 
+-- The direction actually usable at the current selection (falls back if the
+-- preferred direction has no word there).
+function CrosswordView:effectiveDir()
+    local p = self.puzzle
+    if not self.sel_r then return self.dir end
+    if Puzzle.has_word(p, self.sel_r, self.sel_c, self.dir) then return self.dir end
+    local other = (self.dir == "across") and "down" or "across"
+    if Puzzle.has_word(p, self.sel_r, self.sel_c, other) then return other end
+    return self.dir
+end
+
+-- Set { [r][c]=true } for the cells of the active word (for highlighting).
+function CrosswordView:activeWordSet()
+    local set = {}
+    if not self.sel_r then return set end
+    local cells = Puzzle.word(self.puzzle, self.sel_r, self.sel_c, self:effectiveDir())
+    for _wi = 1, #cells do
+        local cc = cells[_wi]
+        set[cc.r] = set[cc.r] or {}
+        set[cc.r][cc.c] = true
+    end
+    return set
+end
+
 -- The clue string for the current selection + direction.
 function CrosswordView:currentClue()
     local p = self.puzzle
     if not self.sel_r then return "" end
-    local dir = self.dir
-    if not Puzzle.has_word(p, self.sel_r, self.sel_c, dir) then
-        dir = (dir == "across") and "down" or "across"
-    end
+    local dir = self:effectiveDir()
     local _cells, num = Puzzle.word(p, self.sel_r, self.sel_c, dir)
     local tbl = (dir == "across") and p.across or p.down
     local label = (dir == "across") and _("Across") or _("Down")
-    local text = num and tbl[num]
     if not num then return _("(no clue)") end
+    local text = tbl and tbl[num]
     return string.format("%d %s: %s", num, label, text or _("(clue missing)"))
 end
 
@@ -504,36 +537,87 @@ function CrosswordView:_clueBar()
             text = self:currentClue(),
             face = Font:getFace("cfont", 18),
             width = self.screen_w - 2 * self.pad - Screen:scaleBySize(16),
+            height = self.clue_h - Screen:scaleBySize(12),
         },
     }
 end
 
-function CrosswordView:_buttonRow()
-    local n = 5
-    local spacing = Screen:scaleBySize(6)
-    local bw = math.floor((self.screen_w - 2 * self.pad - (n - 1) * spacing) / n)
-    local dir_label = (self.dir == "across") and _("Across") or _("Down")
-
-    local defs = {
-        { text = dir_label,     cb = function() self:toggleDir() end },
-        { text = _("Check"),    cb = function() self:check() end },
-        { text = _("Reveal"),   cb = function() self:reveal() end },
-        { text = _("Clear"),    cb = function() self:confirmClear() end },
-        { text = _("More ≡"),   cb = function() self:moreMenu() end },
+-- one button in the on-screen keyboard / control rows
+function CrosswordView:_key(text, cb, w, h, bold, font_size)
+    return Button:new{
+        text = text, width = w, height = h,
+        bordersize = Screen:scaleBySize(1),
+        margin = 0,
+        radius = Screen:scaleBySize(4),
+        text_font_face = "cfont",
+        text_font_size = font_size or 22,
+        text_font_bold = bold ~= false,
+        callback = cb,
     }
-    local row = HorizontalGroup:new{}
-    for i, d in ipairs(defs) do
-        if i > 1 then table.insert(row, HorizontalSpan:new{ width = spacing }) end
-        table.insert(row, Button:new{
-            text = d.text, width = bw, height = self.btn_h,
-            bordersize = Screen:scaleBySize(1),
-            callback = d.cb,
-        })
+end
+
+function CrosswordView:_buttonRowFromList(defs, h, per_row, bold, font_size)
+    local avail = self.screen_w - 2 * self.pad
+    local bw = math.floor((avail - (per_row - 1) * self.key_gap) / per_row)
+    local row = HorizontalGroup:new{ align = "center" }
+    for i = 1, #defs do
+        if i > 1 then table.insert(row, HorizontalSpan:new{ width = self.key_gap }) end
+        table.insert(row, self:_key(defs[i].text, defs[i].cb, bw, h, bold, font_size))
     end
     return row
 end
 
+-- The on-screen A–Z letter panel + control + action rows.
+function CrosswordView:_panel()
+    local letter_rows = { "ABCDEFG", "HIJKLMN", "OPQRSTU", "VWXYZ" }
+    local group = VerticalGroup:new{ align = "center" }
+    for li = 1, #letter_rows do
+        local defs = {}
+        local rowstr = letter_rows[li]
+        for i = 1, #rowstr do
+            local ch = rowstr:sub(i, i)
+            defs[#defs + 1] = { text = ch, cb = function() self:writeLetter(ch) end }
+        end
+        table.insert(group, self:_buttonRowFromList(defs, self.key_h, 7, true, 24))
+        table.insert(group, VerticalSpan:new{ width = self.key_gap })
+    end
+
+    -- control row: direction toggle, backspace, skip, erase
+    local dir_label = (self:effectiveDir() == "across") and _("↔ Across") or _("↕ Down")
+    local ctrl = {
+        { text = dir_label,      cb = function() self:toggleDir() end },
+        { text = _("⌫ Back"),    cb = function() self:backspace() end },
+        { text = _("Skip ▸"),    cb = function() self:skip() end },
+        { text = _("Erase"),     cb = function() self:erase() end },
+    }
+    table.insert(group, self:_buttonRowFromList(ctrl, self.ctrl_h, 4, false, 18))
+    table.insert(group, VerticalSpan:new{ width = self.key_gap })
+
+    -- action row: check, reveal, clear, more
+    local action = {
+        { text = _("Check"),  cb = function() self:check() end },
+        { text = _("Reveal"), cb = function() self:reveal() end },
+        { text = _("Clear"),  cb = function() self:confirmClear() end },
+        { text = _("More ≡"), cb = function() self:moreMenu() end },
+    }
+    table.insert(group, self:_buttonRowFromList(action, self.ctrl_h, 4, false, 18))
+    return group
+end
+
 function CrosswordView:_build()
+    -- fresh grid each build so the selection/word highlight is always current
+    self.grid = GridWidget:new{
+        puzzle  = self.puzzle,
+        state   = self.state,
+        wrong   = self.wrong,
+        word    = self:activeWordSet(),
+        cell    = self.cell,
+        grid_w  = self.grid_w,
+        grid_h  = self.grid_h,
+        sel_r   = self.sel_r, sel_c = self.sel_c,
+        on_cell_tap = function(r, c) self:onCellTap(r, c) end,
+    }
+
     local body = VerticalGroup:new{
         align = "left",
         self:_titleBar(),
@@ -545,7 +629,10 @@ function CrosswordView:_build()
             self.grid,
         },
         VerticalSpan:new{ width = self.gap },
-        self:_buttonRow(),
+        CenterContainer:new{
+            dimen = Geom:new{ w = self.screen_w - 2 * self.pad, h = self.panel_h },
+            self:_panel(),
+        },
     }
     return FrameContainer:new{
         width = self.screen_w, height = self.screen_h,
@@ -555,12 +642,13 @@ function CrosswordView:_build()
     }
 end
 
--- Rebuild everything and repaint (only happens on taps — no animation).
+-- Rebuild everything and repaint with a non-flashing partial (ui) refresh.
 function CrosswordView:refresh()
-    self.grid.sel_r, self.grid.sel_c = self.sel_r, self.sel_c
-    self.grid:rebuild()
-    self[1] = self:_build()
-    UIManager:setDirty(self, "ui")
+    local ok = pcall(function() self[1] = self:_build() end)
+    if not ok then return end
+    UIManager:setDirty(self, function()
+        return "ui", self.dimen or Geom:new{ x = 0, y = 0, w = self.screen_w, h = self.screen_h }
+    end)
 end
 
 -- ----------------------------------------------------------------------------
@@ -576,10 +664,10 @@ function CrosswordView:onCellTap(r, c)
     end
     self.sel_r, self.sel_c = r, c
     if not Puzzle.has_word(p, r, c, self.dir) then
-        self.dir = (self.dir == "across") and "down" or "across"
+        local other = (self.dir == "across") and "down" or "across"
+        if Puzzle.has_word(p, r, c, other) then self.dir = other end
     end
     self:refresh()
-    self:promptLetter()
 end
 
 function CrosswordView:toggleDir()
@@ -593,9 +681,11 @@ end
 
 -- Advance the selection to the next open cell in the current word.
 function CrosswordView:advance()
+    if not self.sel_r then return false end
     local p = self.puzzle
-    local cells = Puzzle.word(p, self.sel_r, self.sel_c, self.dir)
-    for i, cell in ipairs(cells) do
+    local cells = Puzzle.word(p, self.sel_r, self.sel_c, self:effectiveDir())
+    for i = 1, #cells do
+        local cell = cells[i]
         if cell.r == self.sel_r and cell.c == self.sel_c then
             local nxt = cells[i + 1]
             if nxt then self.sel_r, self.sel_c = nxt.r, nxt.c; return true end
@@ -605,41 +695,57 @@ function CrosswordView:advance()
     return false
 end
 
--- One-letter input dialog that stores the letter, advances, and re-opens for
--- the next cell so a word can be typed in a run. Cancel stops the run.
-function CrosswordView:promptLetter()
+-- Move the selection back one cell in the current word.
+function CrosswordView:retreat()
+    if not self.sel_r then return false end
+    local p = self.puzzle
+    local cells = Puzzle.word(p, self.sel_r, self.sel_c, self:effectiveDir())
+    for i = 1, #cells do
+        local cell = cells[i]
+        if cell.r == self.sel_r and cell.c == self.sel_c then
+            local prv = cells[i - 1]
+            if prv then self.sel_r, self.sel_c = prv.r, prv.c; return true end
+            return false
+        end
+    end
+    return false
+end
+
+-- Write a letter to the selected cell and advance to the next cell.
+function CrosswordView:writeLetter(letter)
     if not self.sel_r then return end
-    local r, c = self.sel_r, self.sel_c
-    local current = (self.state[r] and self.state[r][c]) or ""
-    local dialog
-    dialog = InputDialog:new{
-        title = self:currentClue(),
-        input = current,
-        input_hint = _("one letter"),
-        buttons = {{
-            { text = _("Cancel"), id = "close", callback = function()
-                UIManager:close(dialog)
-            end },
-            { text = _("Erase"), callback = function()
-                UIManager:close(dialog)
-                self:setLetter(r, c, "")
-                self:advance()
-                self:refresh()
-                self:promptLetter()
-            end },
-            { text = _("OK"), is_enter_default = true, callback = function()
-                local txt = dialog:getInputText() or ""
-                UIManager:close(dialog)
-                local letter = txt:gsub("%s", ""):sub(1, 1):upper()
-                self:setLetter(r, c, letter)
-                local moved = self:advance()
-                self:refresh()
-                if moved and letter ~= "" then self:promptLetter() end
-            end },
-        }},
-    }
-    UIManager:show(dialog)
-    if dialog.onShowKeyboard then pcall(function() dialog:onShowKeyboard() end) end
+    self:setLetter(self.sel_r, self.sel_c, tostring(letter):sub(1, 1):upper())
+    self:advance()
+    self:refresh()
+end
+
+-- Backspace: if the current cell has a letter, erase it in place; otherwise
+-- step back to the previous cell and erase that one.
+function CrosswordView:backspace()
+    if not self.sel_r then return end
+    local cur = self.state[self.sel_r] and self.state[self.sel_r][self.sel_c]
+    if cur and cur ~= "" then
+        self:setLetter(self.sel_r, self.sel_c, "")
+    else
+        if self:retreat() then
+            self:setLetter(self.sel_r, self.sel_c, "")
+        end
+    end
+    self:refresh()
+end
+
+-- Skip: leave this cell as-is and move to the next one.
+function CrosswordView:skip()
+    if not self.sel_r then return end
+    self:advance()
+    self:refresh()
+end
+
+-- Erase: clear the current cell without moving.
+function CrosswordView:erase()
+    if not self.sel_r then return end
+    self:setLetter(self.sel_r, self.sel_c, "")
+    self:refresh()
 end
 
 function CrosswordView:setLetter(r, c, letter)
@@ -648,7 +754,7 @@ function CrosswordView:setLetter(r, c, letter)
     self.state[r][c] = letter
     -- editing clears the wrong-mark on this cell
     if self.wrong[r] then self.wrong[r][c] = nil end
-    self:saveProgress()
+    pcall(function() self:saveProgress() end)
 end
 
 function CrosswordView:check()
@@ -677,7 +783,6 @@ function CrosswordView:check()
             end
         end
     end
-    self.grid.wrong = self.wrong
     self:refresh()
     local msg
     if filled == 0 then
@@ -724,8 +829,7 @@ end
 function CrosswordView:clearAll()
     for r = 1, self.puzzle.height do self.state[r] = {} end
     self.wrong = {}
-    self.grid.wrong = self.wrong
-    self:saveProgress()
+    pcall(function() self:saveProgress() end)
     self:refresh()
 end
 
@@ -741,17 +845,20 @@ function CrosswordView:moreMenu()
                 if self.on_pick then self.on_pick() end
             end }},
             {{ text = _("Save progress now"), callback = function()
-                UIManager:close(bd); self:saveProgress()
+                UIManager:close(bd); pcall(function() self:saveProgress() end)
                 UIManager:show(InfoMessage:new{ timeout = 2, text = _("Progress saved.") })
             end }},
             {{ text = _("How to play"), callback = function()
                 UIManager:close(bd)
                 UIManager:show(InfoMessage:new{ text = _(
-                    "Tap a cell to select it and type with the keyboard.\n"
-                 .. "Tap the selected cell again to switch Across/Down.\n"
-                 .. "Check marks wrong cells with a thick border.\n"
-                 .. "Reveal fills the selected cell from the solution.\n"
-                 .. "Progress saves automatically.") })
+                    "Tap a cell to select it (shaded dark). The rest of the word\n"
+                 .. "is shaded light. Tap the selected cell again to switch\n"
+                 .. "Across/Down.\n\n"
+                 .. "Use the on-screen A–Z buttons to type — each letter fills the\n"
+                 .. "selected cell and moves to the next. ⌫ Back erases, Skip moves\n"
+                 .. "on, Erase clears the cell.\n\n"
+                 .. "Check marks wrong cells with a thick border. Reveal fills the\n"
+                 .. "selected cell. Progress saves automatically.") })
             end }},
             {{ text = _("Close crossword"), callback = function()
                 UIManager:close(bd); self:onClose()
@@ -806,14 +913,14 @@ function CrosswordView:loadProgress()
 end
 
 function CrosswordView:onClose()
-    self:saveProgress()
+    pcall(function() self:saveProgress() end)
     UIManager:close(self)
     return true
 end
 
 -- hardware back / menu keys close the view too (if any are present)
 function CrosswordView:onCloseWidget()
-    self:saveProgress()
+    pcall(function() self:saveProgress() end)
 end
 
 -- ============================================================================
@@ -852,8 +959,8 @@ function Crossword:listPuzzles()
             if f:match("%.ipuz$") then files[#files + 1] = f end
         end
         table.sort(files)
-        for _, f in ipairs(files) do
-            items[#items + 1] = { label = "📄  " .. f, path = CROSS_DIR .. "/" .. f }
+        for _fi = 1, #files do
+            items[#items + 1] = { label = "📄  " .. files[_fi], path = CROSS_DIR .. "/" .. files[_fi] }
         end
     end
     return items
@@ -864,7 +971,8 @@ function Crossword:openPicker()
     mkdir_p(PROGRESS_DIR)
     local entries = self:listPuzzles()
     local item_table = {}
-    for _, e in ipairs(entries) do
+    for _ei = 1, #entries do
+        local e = entries[_ei]
         item_table[#item_table + 1] = {
             text = e.label,
             callback = function()
@@ -904,7 +1012,12 @@ function Crossword:playFile(path)
         UIManager:show(InfoMessage:new{ text = string.format(_("Not valid JSON:\n%s"), path) })
         return
     end
-    local puzzle, err = Puzzle.from_ipuz(decoded)
+    local nok, puzzle, err = pcall(Puzzle.from_ipuz, decoded)
+    if not nok then
+        UIManager:show(InfoMessage:new{ text = string.format(
+            _("Could not parse .ipuz:\n%s"), path) })
+        return
+    end
     if not puzzle then
         UIManager:show(InfoMessage:new{ text = string.format(
             _("Could not load .ipuz (%s):\n%s"), err or "?", path) })
@@ -914,15 +1027,26 @@ function Crossword:playFile(path)
 end
 
 function Crossword:play(puzzle)
+    -- Build and show the view defensively: any failure shows a message and
+    -- returns to the picker instead of throwing (which could crash KOReader).
     local view
-    view = CrosswordView:new{
-        puzzle = puzzle,
-        on_pick = function()
-            UIManager:close(view)
-            UIManager:nextTick(function() self:openPicker() end)
-        end,
-    }
-    UIManager:show(view)
+    local ok, err = pcall(function()
+        view = CrosswordView:new{
+            puzzle = puzzle,
+            on_pick = function()
+                UIManager:close(view)
+                UIManager:nextTick(function() self:openPicker() end)
+            end,
+        }
+        UIManager:show(view)
+    end)
+    if not ok then
+        if view then pcall(function() UIManager:close(view) end) end
+        logger.warn("Crossword: failed to open puzzle:", err)
+        UIManager:show(InfoMessage:new{ text = string.format(
+            _("Sorry — this puzzle could not be opened:\n%s"), tostring(err)) })
+        UIManager:nextTick(function() self:openPicker() end)
+    end
 end
 
 return Crossword
@@ -930,16 +1054,11 @@ return Crossword
 --[[
 TODOs / notes:
   * .puz (binary) import: the Across Lite .puz format is a packed binary blob
-    (header + solution + state + strings). It is parseable in pure Lua with
-    string.byte/struct-style unpacking, but it is fiddly (checksums, extension
-    sections, rebus) and was descoped for this MVP. Add a puz_to_puzzle(data)
-    that returns the same normalized table Puzzle.from_ipuz produces.
-  * "Daily fetch": no network feature here. Could add a menu action that
-    downloads a daily .ipuz (reusing The Daily's http_do + runWhenOnline) into
-    CROSS_DIR, then opens it.
-  * AI clue help: an optional "Explain this clue" using the Anthropic config at
-    /mnt/us/apps/thedaily/config.lua (never hardcode a key) could be added.
+    (header + solution + state + strings). It is parseable in pure Lua but
+    fiddly (checksums, extensions, rebus) and was descoped. Add a
+    puz_to_puzzle(data) returning the same normalized table from_ipuz produces.
+  * "Daily fetch": a menu action could download a daily .ipuz (reusing The
+    Daily's http_do + runWhenOnline) into CROSS_DIR, then open it.
   * Numbering for imported .ipuz is computed locally from the block layout
-    rather than trusting ipuz-provided numbers; standard puzzles agree, but an
-    unusual numbering scheme could mismatch clue keys.
+    rather than trusting ipuz-provided numbers; standard puzzles agree.
 ]]

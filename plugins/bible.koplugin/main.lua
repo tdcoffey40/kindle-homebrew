@@ -1,22 +1,29 @@
 --[[--
-Bible — read Scripture on your e-ink Kindle.
+Bible — browse and read Scripture on your e-ink Kindle.
 
-Three tools, all offline-friendly:
-  1. Read passage — type a reference (e.g. "John 3:16", "Psalm 23"), pick a
-     translation, and read it cleanly in a text viewer.
-  2. Lectio Divina — fetch a passage, then ask your configured AI to guide a
-     4-movement Lectio Divina (Lectio, Meditatio, Oratio, Contemplatio)
-     grounded in that exact text.
-  3. Reading plan — follow a dated plan (from config.lua), open today's entry,
-     and mark days as read.
+Browse-first reader:
+  1. Read      — Book → Chapter → Verses, rendered as one flowing paragraph with
+                 superscript verse numbers (¹⁶For God so loved… ¹⁷For God sent…).
+  2. Search    — fuzzy reference jump ("jhn 3 16", "1 cor 13", "eccl 3") plus an
+                 optional fuzzy text search over chapters you've already cached.
+  3. Translation — toggle between translations; the choice is remembered.
+  4. Lectio Divina — AI-guided prayerful reading grounded in a passage.
+  5. Reading plan  — follow a dated plan from config.lua.
 
-Passage text currently comes from the free API bible-api.com. All fetching is
-isolated in Bible:fetchPassage() so it is trivial to swap for your own Bible
-JSON later (see TODOs at the bottom of this file).
+Two text backends (see fetchChapter):
+  a. bible-api.com (online) for the free public-domain set: KJV, WEB, ASV, BBE.
+  b. Pluggable GitHub-raw JSON for anything you host yourself (ESV, NIV, NIrV…):
+        <source_base>/<CODE>/<bookId>/<chapter>.json
+     returning { "reference": "...", "verses": [ {"verse":1,"text":"..."}, ... ] }
+     bookId is a lowercase, no-space id, e.g. "john", "1corinthians", "psalms".
+
+Every fetched chapter is cached under:
+     /mnt/us/apps/bible/cache/<CODE>/<bookId>/<chapter>.json
+so re-reads (and the fuzzy text search) work offline.
 
 On-device files:
-  /mnt/us/apps/bible/settings.lua  — chosen translation, last passage, read log
-  /mnt/us/apps/bible/config.lua    — your reading plan (created from a template)
+  /mnt/us/apps/bible/settings.lua  — chosen translation, last reference, read log
+  /mnt/us/apps/bible/config.lua    — translations/source_base/default + reading plan
   /mnt/us/apps/thedaily/config.lua — reused for its [ai] block (never hardcode a key)
 --]]--
 
@@ -24,32 +31,134 @@ local ButtonDialog    = require("ui/widget/buttondialog")
 local Dispatcher      = require("dispatcher")
 local InfoMessage     = require("ui/widget/infomessage")
 local InputDialog     = require("ui/widget/inputdialog")
+local Menu            = require("ui/widget/menu")
 local TextViewer      = require("ui/widget/textviewer")
 local UIManager       = require("ui/uimanager")
 local NetworkMgr      = require("ui/network/manager")
 local LuaSettings     = require("luasettings")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local Screen          = require("device").screen
 local lfs             = require("libs/libkoreader-lfs")
 local logger          = require("logger")
 local _               = require("gettext")
 
 local APP_DIR         = "/mnt/us/apps/bible"
 local SETTINGS_FILE   = APP_DIR .. "/settings.lua"
+local CACHE_DIR       = APP_DIR .. "/cache"
 local CONFIG          = APP_DIR .. "/config.lua"
 local THEDAILY_CONFIG = "/mnt/us/apps/thedaily/config.lua"
 
--- bible-api.com default translation is "web" (World English Bible).
-local TRANSLATIONS = {
-    { id = "web", name = "World English Bible" },
-    { id = "kjv", name = "King James Version" },
-    { id = "asv", name = "American Standard Version" },
-    { id = "bbe", name = "Bible in Basic English" },
+-- ---------- defaults (used when config.lua is absent) -----------------------
+
+local DEFAULT_SOURCE_BASE = "https://raw.githubusercontent.com/tdcoffey40/bible_study/main"
+local DEFAULT_CODE        = "KJV"
+local DEFAULT_TRANSLATIONS = {
+    { code = "KJV",  label = "King James",       via = "bibleapi", api = "kjv" },
+    { code = "WEB",  label = "World English",    via = "bibleapi", api = "web" },
+    { code = "ASV",  label = "American Standard", via = "bibleapi", api = "asv" },
+    { code = "BBE",  label = "Basic English",    via = "bibleapi", api = "bbe" },
+    { code = "ESV",  label = "ESV",  via = "json" },
+    { code = "NIV",  label = "NIV",  via = "json" },
+    { code = "NIRV", label = "NIrV", via = "json" },
 }
-local DEFAULT_TRANSLATION = "web"
+
+-- ---------- the 66 books ----------------------------------------------------
+-- name   : used for display AND for the bible-api.com URL (e.g. "1 Corinthians")
+-- id     : lowercase, no-space id, used for json schema + cache path
+-- chapters, testament ("OT"/"NT"), ab = common abbreviations (fuzzy aids)
+
+local BOOKS = {
+    { name="Genesis",         id="genesis",       chapters=50, testament="OT", ab={"gen","gn"} },
+    { name="Exodus",          id="exodus",        chapters=40, testament="OT", ab={"exo","ex","exod"} },
+    { name="Leviticus",       id="leviticus",     chapters=27, testament="OT", ab={"lev","lv"} },
+    { name="Numbers",         id="numbers",       chapters=36, testament="OT", ab={"num","nm","nu"} },
+    { name="Deuteronomy",     id="deuteronomy",   chapters=34, testament="OT", ab={"deut","dt","deu"} },
+    { name="Joshua",          id="joshua",        chapters=24, testament="OT", ab={"josh","jos"} },
+    { name="Judges",          id="judges",        chapters=21, testament="OT", ab={"judg","jdg"} },
+    { name="Ruth",            id="ruth",          chapters=4,  testament="OT", ab={"rth","ru"} },
+    { name="1 Samuel",        id="1samuel",       chapters=31, testament="OT", ab={"1sam","1sa","1sm"} },
+    { name="2 Samuel",        id="2samuel",       chapters=24, testament="OT", ab={"2sam","2sa","2sm"} },
+    { name="1 Kings",         id="1kings",        chapters=22, testament="OT", ab={"1kgs","1ki","1kg"} },
+    { name="2 Kings",         id="2kings",        chapters=25, testament="OT", ab={"2kgs","2ki","2kg"} },
+    { name="1 Chronicles",    id="1chronicles",   chapters=29, testament="OT", ab={"1chron","1chr","1ch"} },
+    { name="2 Chronicles",    id="2chronicles",   chapters=36, testament="OT", ab={"2chron","2chr","2ch"} },
+    { name="Ezra",            id="ezra",          chapters=10, testament="OT", ab={"ezr"} },
+    { name="Nehemiah",        id="nehemiah",      chapters=13, testament="OT", ab={"neh","ne"} },
+    { name="Esther",          id="esther",        chapters=10, testament="OT", ab={"esth","est"} },
+    { name="Job",             id="job",           chapters=42, testament="OT", ab={"jb"} },
+    { name="Psalms",          id="psalms",        chapters=150,testament="OT", ab={"ps","psa","psalm","pss"} },
+    { name="Proverbs",        id="proverbs",      chapters=31, testament="OT", ab={"prov","prv","pr"} },
+    { name="Ecclesiastes",    id="ecclesiastes",  chapters=12, testament="OT", ab={"eccl","ecc","qoh"} },
+    { name="Song of Solomon", id="songofsolomon", chapters=8,  testament="OT", ab={"song","sos","ss","canticles"} },
+    { name="Isaiah",          id="isaiah",        chapters=66, testament="OT", ab={"isa","is"} },
+    { name="Jeremiah",        id="jeremiah",      chapters=52, testament="OT", ab={"jer","je"} },
+    { name="Lamentations",    id="lamentations",  chapters=5,  testament="OT", ab={"lam","la"} },
+    { name="Ezekiel",         id="ezekiel",       chapters=48, testament="OT", ab={"ezek","eze","ezk"} },
+    { name="Daniel",          id="daniel",        chapters=12, testament="OT", ab={"dan","dn"} },
+    { name="Hosea",           id="hosea",         chapters=14, testament="OT", ab={"hos","ho"} },
+    { name="Joel",            id="joel",          chapters=3,  testament="OT", ab={"jl","joe"} },
+    { name="Amos",            id="amos",          chapters=9,  testament="OT", ab={"am","amo"} },
+    { name="Obadiah",         id="obadiah",       chapters=1,  testament="OT", ab={"obad","oba","ob"} },
+    { name="Jonah",           id="jonah",         chapters=4,  testament="OT", ab={"jon","jnh"} },
+    { name="Micah",           id="micah",         chapters=7,  testament="OT", ab={"mic","mi"} },
+    { name="Nahum",           id="nahum",         chapters=3,  testament="OT", ab={"nah","na"} },
+    { name="Habakkuk",        id="habakkuk",      chapters=3,  testament="OT", ab={"hab","hb"} },
+    { name="Zephaniah",       id="zephaniah",     chapters=3,  testament="OT", ab={"zeph","zep","zp"} },
+    { name="Haggai",          id="haggai",        chapters=2,  testament="OT", ab={"hag","hg"} },
+    { name="Zechariah",       id="zechariah",     chapters=14, testament="OT", ab={"zech","zec","zc"} },
+    { name="Malachi",         id="malachi",       chapters=4,  testament="OT", ab={"mal","ml"} },
+    { name="Matthew",         id="matthew",       chapters=28, testament="NT", ab={"matt","mt","mat"} },
+    { name="Mark",            id="mark",          chapters=16, testament="NT", ab={"mk","mrk","mar"} },
+    { name="Luke",            id="luke",          chapters=24, testament="NT", ab={"lk","luk"} },
+    { name="John",            id="john",          chapters=21, testament="NT", ab={"jhn","jn","joh"} },
+    { name="Acts",            id="acts",          chapters=28, testament="NT", ab={"act","ac"} },
+    { name="Romans",          id="romans",        chapters=16, testament="NT", ab={"rom","ro","rm"} },
+    { name="1 Corinthians",   id="1corinthians",  chapters=16, testament="NT", ab={"1cor","1co","1corinth"} },
+    { name="2 Corinthians",   id="2corinthians",  chapters=13, testament="NT", ab={"2cor","2co","2corinth"} },
+    { name="Galatians",       id="galatians",     chapters=6,  testament="NT", ab={"gal","ga"} },
+    { name="Ephesians",       id="ephesians",     chapters=6,  testament="NT", ab={"eph","ephes"} },
+    { name="Philippians",     id="philippians",   chapters=4,  testament="NT", ab={"phil","php","phlp"} },
+    { name="Colossians",      id="colossians",    chapters=4,  testament="NT", ab={"col","co"} },
+    { name="1 Thessalonians", id="1thessalonians",chapters=5,  testament="NT", ab={"1thess","1th","1thes"} },
+    { name="2 Thessalonians", id="2thessalonians",chapters=3,  testament="NT", ab={"2thess","2th","2thes"} },
+    { name="1 Timothy",       id="1timothy",      chapters=6,  testament="NT", ab={"1tim","1ti","1tm"} },
+    { name="2 Timothy",       id="2timothy",      chapters=4,  testament="NT", ab={"2tim","2ti","2tm"} },
+    { name="Titus",           id="titus",         chapters=3,  testament="NT", ab={"tit","ti"} },
+    { name="Philemon",        id="philemon",      chapters=1,  testament="NT", ab={"philem","phm","phlm"} },
+    { name="Hebrews",         id="hebrews",       chapters=13, testament="NT", ab={"heb","hbr"} },
+    { name="James",           id="james",         chapters=5,  testament="NT", ab={"jas","jm","jms"} },
+    { name="1 Peter",         id="1peter",        chapters=5,  testament="NT", ab={"1pet","1pe","1pt"} },
+    { name="2 Peter",         id="2peter",        chapters=3,  testament="NT", ab={"2pet","2pe","2pt"} },
+    { name="1 John",          id="1john",         chapters=5,  testament="NT", ab={"1jn","1jhn","1jo"} },
+    { name="2 John",          id="2john",         chapters=1,  testament="NT", ab={"2jn","2jhn","2jo"} },
+    { name="3 John",          id="3john",         chapters=1,  testament="NT", ab={"3jn","3jhn","3jo"} },
+    { name="Jude",            id="jude",          chapters=1,  testament="NT", ab={"jud","jde"} },
+    { name="Revelation",      id="revelation",    chapters=22, testament="NT", ab={"rev","rv","apoc","apocalypse"} },
+}
 
 local DEFAULT_CONFIG = [[-- Bible config. Edit over USB, then re-run from the menu.
--- A reading plan maps a date (YYYY-MM-DD) to a passage reference.
+--
+-- translations : the list offered in the Translation toggle. Each entry is
+--   { code, label, via, [api] }.  via="bibleapi" fetches from bible-api.com
+--   (needs the public-domain "api" code); via="json" fetches your own hosted
+--   JSON at:  source_base/<CODE>/<bookId>/<chapter>.json
+--   with shape { "reference":"...", "verses":[ {"verse":1,"text":"..."}, ... ] }
+--   bookId is lowercase & no spaces, e.g. "john", "1corinthians", "psalms".
+-- source_base  : base URL for every via="json" translation.
+-- default      : the CODE selected until you toggle another.
+-- plan         : a reading plan mapping YYYY-MM-DD -> a passage reference.
 return {
+    source_base = "https://raw.githubusercontent.com/tdcoffey40/bible_study/main",
+    default = "KJV",
+    translations = {
+        { code="KJV",  label="King James",        via="bibleapi", api="kjv" },
+        { code="WEB",  label="World English",     via="bibleapi", api="web" },
+        { code="ASV",  label="American Standard", via="bibleapi", api="asv" },
+        { code="BBE",  label="Basic English",     via="bibleapi", api="bbe" },
+        { code="ESV",  label="ESV",  via="json" },
+        { code="NIV",  label="NIV",  via="json" },
+        { code="NIRV", label="NIrV", via="json" },
+    },
     plan = {
         ["2026-12-22"] = "John 1",
         ["2026-12-23"] = "John 2",
@@ -61,59 +170,65 @@ return {
 
 local Bible = WidgetContainer:extend{ name = "bible", is_doc_only = false }
 
--- ---------- fs helpers ------------------------------------------------------
+-- ---------- small helpers ---------------------------------------------------
 
 local function mkdir_p(path)
     local cur = ""
     for part in path:gmatch("[^/]+") do cur = cur .. "/" .. part; lfs.mkdir(cur) end
 end
 
--- ---------- settings --------------------------------------------------------
+local function clean(s)
+    return (tostring(s or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", ""))
+end
 
-function Bible:settings()
-    if not self._settings then
-        mkdir_p(APP_DIR)
-        self._settings = LuaSettings:open(SETTINGS_FILE)
+-- Unicode superscript digits for verse numbers.
+local SUP = { ["0"]="⁰",["1"]="¹",["2"]="²",["3"]="³",["4"]="⁴",
+              ["5"]="⁵",["6"]="⁶",["7"]="⁷",["8"]="⁸",["9"]="⁹" }
+local function superscript(n)
+    return (tostring(n):gsub("%d", function(d) return SUP[d] or d end))
+end
+
+-- Render an array of {verse, text} as one flowing paragraph.
+local function render_paragraph(verses)
+    local parts = {}
+    for _idx, v in ipairs(verses or {}) do
+        local vt = clean(v.text)
+        if v.verse ~= nil then
+            parts[#parts + 1] = superscript(v.verse) .. vt
+        else
+            parts[#parts + 1] = vt
+        end
     end
-    return self._settings
+    return table.concat(parts, " ")
 end
 
-function Bible:getTranslation()
-    local t = self:settings():readSetting("translation")
-    return t or DEFAULT_TRANSLATION
-end
-
-function Bible:translationName(id)
-    for _ignore, t in ipairs(TRANSLATIONS) do
-        if t.id == id then return t.name end
+-- Levenshtein distance (for fuzzy book resolution).
+local function lev(a, b)
+    local la, lb = #a, #b
+    if la == 0 then return lb end
+    if lb == 0 then return la end
+    local prev = {}
+    for j = 0, lb do prev[j] = j end
+    for i = 1, la do
+        local cur = { [0] = i }
+        local ca = a:byte(i)
+        for j = 1, lb do
+            local cost = (ca == b:byte(j)) and 0 or 1
+            local del, ins, sub = prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost
+            local m = del
+            if ins < m then m = ins end
+            if sub < m then m = sub end
+            cur[j] = m
+        end
+        prev = cur
     end
-    return id
+    return prev[lb]
 end
 
--- ---------- config (reading plan) -------------------------------------------
-
--- Returns cfg (table) and created (bool). Creates a starter template if absent.
-function Bible:loadConfig()
-    mkdir_p(APP_DIR)
-    local created = false
-    if not lfs.attributes(CONFIG, "mode") then
-        local f = io.open(CONFIG, "w")
-        if f then f:write(DEFAULT_CONFIG); f:close(); created = true end
-    end
-    local chunk = loadfile(CONFIG)
-    if not chunk then return nil, created end
-    local ok, cfg = pcall(chunk)
-    if not ok or type(cfg) ~= "table" then return nil, created end
-    return cfg, created
-end
-
--- Load only the [ai] block from The Daily's config (so we never hardcode a key).
-function Bible:loadAIConfig()
-    local chunk = loadfile(THEDAILY_CONFIG)
-    if not chunk then return nil end
-    local ok, cfg = pcall(chunk)
-    if not ok or type(cfg) ~= "table" then return nil end
-    return cfg.ai
+local function url_encode_ref(s)
+    s = s:gsub("[^%w%s:%.%-]", function(c) return string.format("%%%02X", string.byte(c)) end)
+    s = s:gsub("%s+", "+")
+    return s
 end
 
 -- ---------- http ------------------------------------------------------------
@@ -135,44 +250,592 @@ local function http_do(opts)
     return table.concat(chunks), code
 end
 
--- ---------- passage fetch (THE SWAP POINT) ----------------------------------
---
--- fetchPassage(reference, translation) -> passage, err
---   reference   e.g. "John 3:16" or "Psalm 23"
---   translation one of the ids in TRANSLATIONS (e.g. "kjv"); defaults to "web"
---   passage (on success) = {
---       reference        = "John 3:16",        -- normalized by the source
---       translation_name = "King James Version",
---       translation_id   = "kjv",
---       text             = "<full passage text>",
---       verses           = { { book_name=, chapter=, verse=, text= }, ... },
---   }
---   err (on failure) = a human-readable string.
---
--- To swap bible-api.com for the user's own Bible JSON later, replace ONLY the
--- body of this function: read their JSON, assemble the same `passage` table,
--- and return it. Nothing else in this file needs to change.
+-- ---------- settings & config -----------------------------------------------
 
-local function url_encode_ref(s)
-    s = s:gsub("[^%w%s:%.%-]", function(c) return string.format("%%%02X", string.byte(c)) end)
-    s = s:gsub("%s+", "+")
-    return s
+function Bible:settings()
+    if not self._settings then
+        mkdir_p(APP_DIR)
+        self._settings = LuaSettings:open(SETTINGS_FILE)
+    end
+    return self._settings
 end
 
-function Bible:fetchPassage(reference, translation)
-    reference = reference and reference:gsub("^%s+", ""):gsub("%s+$", "") or ""
-    if reference == "" then return nil, _("No reference given.") end
-    translation = translation or self:getTranslation()
+-- Returns cfg (table) and created (bool). Creates a starter template if absent.
+function Bible:loadConfig()
+    mkdir_p(APP_DIR)
+    local created = false
+    if not lfs.attributes(CONFIG, "mode") then
+        local f = io.open(CONFIG, "w")
+        if f then f:write(DEFAULT_CONFIG); f:close(); created = true end
+    end
+    local chunk = loadfile(CONFIG)
+    if not chunk then return nil, created end
+    local ok, cfg = pcall(chunk)
+    if not ok or type(cfg) ~= "table" then return nil, created end
+    return cfg, created
+end
 
-    local ok_json, rapidjson = pcall(require, "rapidjson")
+function Bible:configTable()
+    if self._cfg == nil then
+        local cfg = self:loadConfig()
+        self._cfg = cfg or false
+    end
+    return self._cfg or nil
+end
+
+function Bible:getTranslations()
+    if not self._translations then
+        local cfg = self:configTable()
+        if cfg and type(cfg.translations) == "table" and #cfg.translations > 0 then
+            self._translations = cfg.translations
+        else
+            self._translations = DEFAULT_TRANSLATIONS
+        end
+    end
+    return self._translations
+end
+
+function Bible:getSourceBase()
+    local cfg = self:configTable()
+    return (cfg and cfg.source_base) or DEFAULT_SOURCE_BASE
+end
+
+function Bible:getDefaultCode()
+    local cfg = self:configTable()
+    return (cfg and cfg.default) or DEFAULT_CODE
+end
+
+function Bible:getTranslationRecord(code)
+    for _idx, t in ipairs(self:getTranslations()) do
+        if t.code == code then return t end
+    end
+    return nil
+end
+
+function Bible:getTranslation()
+    local code = self:settings():readSetting("translation_code") or self:getDefaultCode()
+    if not self:getTranslationRecord(code) then
+        local first = self:getTranslations()[1]
+        code = first and first.code or code
+    end
+    return code
+end
+
+function Bible:setTranslation(code)
+    local s = self:settings()
+    s:saveSetting("translation_code", code)
+    s:flush()
+end
+
+-- Load only the [ai] block from The Daily's config (so we never hardcode a key).
+function Bible:loadAIConfig()
+    local chunk = loadfile(THEDAILY_CONFIG)
+    if not chunk then return nil end
+    local ok, cfg = pcall(chunk)
+    if not ok or type(cfg) ~= "table" then return nil end
+    return cfg.ai
+end
+
+-- ---------- book lookup / fuzzy reference -----------------------------------
+
+function Bible:bookById(id)
+    for _idx, b in ipairs(BOOKS) do
+        if b.id == id then return b end
+    end
+    return nil
+end
+
+-- Resolve a (space-stripped, lowercased) book query to a book, fuzzily.
+function Bible:resolveBook(q)
+    q = (q or ""):gsub("%s", ""):lower()
+    if q == "" then return nil end
+    -- 1. exact id
+    for _idx, b in ipairs(BOOKS) do if b.id == q then return b end end
+    -- 2. exact abbreviation
+    for _idx, b in ipairs(BOOKS) do
+        for _k, a in ipairs(b.ab or {}) do if a == q then return b end end
+    end
+    -- 3. prefix of id or name
+    for _idx, b in ipairs(BOOKS) do
+        local nn = b.name:lower():gsub("%s", "")
+        if b.id:sub(1, #q) == q or nn:sub(1, #q) == q then return b end
+    end
+    -- 4. substring
+    for _idx, b in ipairs(BOOKS) do
+        local nn = b.name:lower():gsub("%s", "")
+        if b.id:find(q, 1, true) or nn:find(q, 1, true) then return b end
+    end
+    -- 5. nearest by edit distance
+    local best, bestd
+    for _idx, b in ipairs(BOOKS) do
+        local nn = b.name:lower():gsub("%s", "")
+        local d = math.min(lev(q, b.id), lev(q, nn))
+        for _k, a in ipairs(b.ab or {}) do
+            local da = lev(q, a); if da < d then d = da end
+        end
+        if not bestd or d < bestd then bestd = d; best = b end
+    end
+    if best and bestd <= 3 then return best end
+    return nil
+end
+
+-- parseReference(input) -> book, chapter, vstart, vend
+--   chapter nil => only a book was recognised (open the chapter browser)
+--   vstart nil  => whole chapter
+function Bible:parseReference(input)
+    if not input then return nil end
+    local s = input:lower():gsub("^%s+", ""):gsub("%s+$", "")
+    if s == "" then return nil end
+
+    -- leading ordinal (1/2/3 or roman i/ii/iii) belongs to the book name
+    local ord = ""
+    local o, r = s:match("^([123])%s*%.?%s*(%a.*)$")
+    if o then
+        ord = o; s = r
+    else
+        local ro, rr = s:match("^(iii?)%s+(%a.*)$")
+        if ro then ord = tostring(#ro); s = rr end
+    end
+
+    -- split the alphabetic book name from the trailing numbers
+    local namepart, tail = s:match("^(%a[%a%s]-)%s*(%d.*)$")
+    if not namepart then namepart = s; tail = "" end
+    namepart = namepart:gsub("%s+$", "")
+
+    local q = (ord ~= "" and ord or "") .. namepart:gsub("%s", "")
+    local book = self:resolveBook(q)
+    if not book then return nil end
+
+    local chapter, vstart, vend
+    if tail and tail ~= "" then
+        local c, vpart = tail:match("^(%d+)[:%s%.%-]*(.*)$")
+        chapter = tonumber(c)
+        if vpart and vpart ~= "" then
+            local a, b = vpart:match("(%d+)%s*%-%s*(%d+)")
+            if a then
+                vstart = tonumber(a); vend = tonumber(b)
+            else
+                local one = vpart:match("(%d+)")
+                if one then vstart = tonumber(one); vend = vstart end
+            end
+        end
+    end
+    return book, chapter, vstart, vend
+end
+
+-- ---------- cache -----------------------------------------------------------
+
+function Bible:cachePath(code, bookId, chapter)
+    return string.format("%s/%s/%s/%d.json", CACHE_DIR, code, bookId, chapter)
+end
+
+function Bible:readCache(code, bookId, chapter)
+    local p = self:cachePath(code, bookId, chapter)
+    if not lfs.attributes(p, "mode") then return nil end
+    local f = io.open(p, "r"); if not f then return nil end
+    local data = f:read("*a"); f:close()
+    local ok, rj = pcall(require, "rapidjson"); if not ok then return nil end
+    local pok, parsed = pcall(rj.decode, data)
+    if not pok or type(parsed) ~= "table" or type(parsed.verses) ~= "table" then return nil end
+    return parsed
+end
+
+function Bible:writeCache(code, bookId, chapter, chap)
+    local ok, rj = pcall(require, "rapidjson"); if not ok then return end
+    local okd, data = pcall(rj.encode, chap); if not okd then return end
+    mkdir_p(string.format("%s/%s/%s", CACHE_DIR, code, bookId))
+    local f = io.open(self:cachePath(code, bookId, chapter), "w")
+    if f then f:write(data); f:close() end
+end
+
+-- ---------- chapter fetch (backends) ----------------------------------------
+-- Returns a normalized chapter: { reference=, verses={ {verse=,text=}, ... } }
+-- or nil, err. Always writes the cache on success.
+
+function Bible:fetchChapter(code, book, chapter)
+    local rec = self:getTranslationRecord(code)
+    if not rec then return nil, _("Unknown translation.") end
+    local ok_json, rj = pcall(require, "rapidjson")
     if not ok_json then return nil, _("JSON support unavailable.") end
 
+    if rec.via == "json" then
+        local url = string.format("%s/%s/%s/%d.json",
+            self:getSourceBase(), rec.code, book.id, chapter)
+        local missing = string.format(
+            _("%s text isn't available yet — add %s/%s/%d.json to your source repo"),
+            rec.code, rec.code, book.id, chapter)
+        local resp, httpcode = http_do{ url = url }
+        if not resp then return nil, string.format(_("Network error: %s"), tostring(httpcode)) end
+        if (type(httpcode) == "number" and httpcode >= 400) or resp == "" then
+            return nil, missing
+        end
+        local pok, parsed = pcall(rj.decode, resp)
+        if not pok or type(parsed) ~= "table" or type(parsed.verses) ~= "table" then
+            return nil, missing
+        end
+        local verses = {}
+        for _idx, v in ipairs(parsed.verses) do
+            verses[#verses + 1] = { verse = tonumber(v.verse) or v.verse, text = tostring(v.text or "") }
+        end
+        local chap = { reference = parsed.reference or (book.name .. " " .. chapter), verses = verses }
+        self:writeCache(code, book.id, chapter, chap)
+        return chap
+    end
+
+    -- bible-api.com: request the whole chapter, cache it, slice later.
+    local api = rec.api or "web"
     local url = string.format("https://bible-api.com/%s?translation=%s",
-        url_encode_ref(reference), translation)
+        url_encode_ref(book.name .. " " .. chapter), api)
     local resp, err = http_do{ url = url }
     if not resp then return nil, string.format(_("Network error: %s"), tostring(err)) end
+    local pok, parsed = pcall(rj.decode, resp)
+    if not pok or type(parsed) ~= "table" then
+        return nil, _("Could not read the response from the Bible source.")
+    end
+    if parsed.error then
+        return nil, string.format(_("%s %d not found (%s)."), book.name, chapter, tostring(parsed.error))
+    end
+    if not parsed.verses or #parsed.verses == 0 then
+        return nil, string.format(_("No verses returned for %s %d."), book.name, chapter)
+    end
+    local verses = {}
+    for _idx, v in ipairs(parsed.verses) do
+        verses[#verses + 1] = { verse = tonumber(v.verse) or v.verse, text = tostring(v.text or "") }
+    end
+    local chap = { reference = parsed.reference or (book.name .. " " .. chapter), verses = verses }
+    self:writeCache(code, book.id, chapter, chap)
+    return chap
+end
 
-    local pok, parsed = pcall(rapidjson.decode, resp)
+-- ---------- rendering a browsed passage -------------------------------------
+
+function Bible:referenceString(book, chapter, vstart, vend)
+    if vstart then
+        if vend and vend ~= vstart then
+            return string.format("%s %d:%d-%d", book.name, chapter, vstart, vend)
+        end
+        return string.format("%s %d:%d", book.name, chapter, vstart)
+    end
+    return string.format("%s %d", book.name, chapter)
+end
+
+function Bible:showChapter(book, chapter, chap, vstart, vend)
+    local verses = chap.verses or {}
+    local sel = {}
+    if vstart then
+        for _idx, v in ipairs(verses) do
+            local n = tonumber(v.verse)
+            if n and n >= vstart and n <= (vend or vstart) then sel[#sel + 1] = v end
+        end
+    end
+    if #sel == 0 then sel = verses end
+
+    local rec = self:getTranslationRecord(self:getTranslation())
+    local label = rec and rec.label or self:getTranslation()
+    local ref = self:referenceString(book, chapter, vstart, vend)
+    local text = string.format("%s  —  %s\n\n%s", ref, label, render_paragraph(sel))
+
+    local s = self:settings()
+    s:saveSetting("last_reference", ref); s:flush()
+
+    UIManager:show(TextViewer:new{ title = ref, text = text })
+end
+
+-- Open a browsed passage: cache first, else go online (Trapper + NetworkMgr).
+function Bible:openPassage(book, chapter, vstart, vend)
+    chapter = chapter or 1
+    if chapter < 1 then chapter = 1 end
+    if chapter > book.chapters then chapter = book.chapters end
+    local code = self:getTranslation()
+
+    local cached = self:readCache(code, book.id, chapter)
+    if cached then
+        self:showChapter(book, chapter, cached, vstart, vend)
+        return
+    end
+
+    NetworkMgr:runWhenOnline(function()
+        local Trapper = require("ui/trapper")
+        Trapper:wrap(function()
+            Trapper:info(string.format(_("Fetching %s %d…"), book.name, chapter))
+            local chap, err = self:fetchChapter(code, book, chapter)
+            Trapper:reset()
+            if not chap then
+                UIManager:show(InfoMessage:new{ text = err or _("Could not fetch passage.") })
+                return
+            end
+            self:showChapter(book, chapter, chap, vstart, vend)
+        end)
+    end)
+end
+
+-- ---------- browse: Book -> Chapter -> Verses -------------------------------
+
+function Bible:closeMenu()
+    if self._menu then UIManager:close(self._menu); self._menu = nil end
+end
+
+function Bible:bookBrowser()
+    self:closeMenu()
+    local item_table = {}
+    item_table[#item_table + 1] = { text = "══  " .. _("Old Testament") .. "  ══" }
+    for _idx, b in ipairs(BOOKS) do
+        if b.testament == "OT" then item_table[#item_table + 1] = { text = b.name, book = b } end
+    end
+    item_table[#item_table + 1] = { text = "══  " .. _("New Testament") .. "  ══" }
+    for _idx, b in ipairs(BOOKS) do
+        if b.testament == "NT" then item_table[#item_table + 1] = { text = b.name, book = b } end
+    end
+    self._menu = Menu:new{
+        title = _("Bible — choose a book"),
+        item_table = item_table,
+        is_borderless = true, is_popout = false,
+        width = Screen:getWidth(), height = Screen:getHeight(),
+        onMenuSelect = function(_m, item)
+            if item.book then self:chapterBrowser(item.book) end
+        end,
+        close_callback = function() self._menu = nil end,
+    }
+    UIManager:show(self._menu)
+end
+
+function Bible:chapterBrowser(book)
+    self:closeMenu()
+    local item_table = { { text = "‹ " .. _("Books"), back = true } }
+    for c = 1, book.chapters do
+        item_table[#item_table + 1] = { text = string.format(_("Chapter %d"), c), chapter = c }
+    end
+    self._menu = Menu:new{
+        title = book.name,
+        item_table = item_table,
+        is_borderless = true, is_popout = false,
+        width = Screen:getWidth(), height = Screen:getHeight(),
+        onMenuSelect = function(_m, item)
+            if item.back then self:bookBrowser()
+            elseif item.chapter then self:verseBrowser(book, item.chapter) end
+        end,
+        close_callback = function() self._menu = nil end,
+    }
+    UIManager:show(self._menu)
+end
+
+function Bible:verseBrowser(book, chapter)
+    self:closeMenu()
+    local item_table = {
+        { text = "‹ " .. string.format(_("%s chapters"), book.name), back = true },
+        { text = _("All verses"), all = true },
+        { text = _("Choose verse range…"), range = true },
+    }
+    self._menu = Menu:new{
+        title = string.format("%s %d", book.name, chapter),
+        item_table = item_table,
+        is_borderless = true, is_popout = false,
+        width = Screen:getWidth(), height = Screen:getHeight(),
+        onMenuSelect = function(_m, item)
+            if item.back then
+                self:chapterBrowser(book)
+            elseif item.all then
+                self:closeMenu(); self:openPassage(book, chapter)
+            elseif item.range then
+                self:closeMenu(); self:promptVerseRange(book, chapter)
+            end
+        end,
+        close_callback = function() self._menu = nil end,
+    }
+    UIManager:show(self._menu)
+end
+
+function Bible:promptVerseRange(book, chapter)
+    local dialog
+    dialog = InputDialog:new{
+        title = string.format(_("%s %d — verses"), book.name, chapter),
+        input = "",
+        input_hint = _("e.g. 16-21, 16, or all"),
+        buttons = {{
+            { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+            { text = _("Show"), is_enter_default = true, callback = function()
+                local t = (dialog:getInputText() or ""):lower():gsub("%s", "")
+                UIManager:close(dialog)
+                if t == "" or t == "all" then self:openPassage(book, chapter); return end
+                local a, b = t:match("(%d+)%-(%d+)")
+                if a then
+                    self:openPassage(book, chapter, tonumber(a), tonumber(b))
+                else
+                    local one = t:match("(%d+)")
+                    if one then self:openPassage(book, chapter, tonumber(one), tonumber(one))
+                    else self:openPassage(book, chapter) end
+                end
+            end },
+        }},
+    }
+    UIManager:show(dialog)
+    if dialog.onShowKeyboard then pcall(function() dialog:onShowKeyboard() end) end
+end
+
+-- ---------- search: fuzzy reference jump + fuzzy cache text search ----------
+
+function Bible:search()
+    local dialog
+    dialog = InputDialog:new{
+        title = _("Search the Bible"),
+        input = self:settings():readSetting("last_reference") or "",
+        input_hint = _("john 3:16 · 1 cor 13 · eccl 3"),
+        buttons = {{
+            { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+            { text = _("Find in cache"), callback = function()
+                local q = dialog:getInputText() or ""
+                UIManager:close(dialog)
+                self:textSearch(q)
+            end },
+            { text = _("Go"), is_enter_default = true, callback = function()
+                local q = dialog:getInputText() or ""
+                UIManager:close(dialog)
+                self:jumpToReference(q)
+            end },
+        }},
+    }
+    UIManager:show(dialog)
+    if dialog.onShowKeyboard then pcall(function() dialog:onShowKeyboard() end) end
+end
+
+function Bible:jumpToReference(input)
+    local book, chapter, vstart, vend = self:parseReference(input)
+    if not book then
+        UIManager:show(InfoMessage:new{ text = string.format(
+            _("Couldn't find a book in \"%s\".\nTry e.g. John 3:16, 1 Cor 13, Eccl 3."), clean(input)) })
+        return
+    end
+    if not chapter then
+        self:chapterBrowser(book)
+        return
+    end
+    self:openPassage(book, chapter, vstart, vend)
+end
+
+-- normalize text for approximate matching (punctuation -> spaces)
+local function norm_for_search(s)
+    return (" " .. tostring(s):lower():gsub("[^%w]+", " ") .. " ")
+end
+
+function Bible:textSearch(query)
+    query = clean(query)
+    if query == "" then
+        UIManager:show(InfoMessage:new{ text = _("Type some words to search your cached chapters.") })
+        return
+    end
+    local needle = norm_for_search(query):gsub("^%s+", ""):gsub("%s+$", "")
+    local code = self:getTranslation()
+    local dir = CACHE_DIR .. "/" .. code
+    if not lfs.attributes(dir, "mode") then
+        UIManager:show(InfoMessage:new{ text = string.format(
+            _("Nothing cached yet for %s.\nText search only covers chapters you've already opened."), code) })
+        return
+    end
+    local ok, rj = pcall(require, "rapidjson")
+    if not ok then
+        UIManager:show(InfoMessage:new{ text = _("JSON support unavailable.") })
+        return
+    end
+
+    local results = {}
+    local limit = 200
+    for bookId in lfs.dir(dir) do
+        if bookId ~= "." and bookId ~= ".." then
+            local bdir = dir .. "/" .. bookId
+            if lfs.attributes(bdir, "mode") == "directory" then
+                local book = self:bookById(bookId)
+                local bname = book and book.name or bookId
+                for fn in lfs.dir(bdir) do
+                    local cnum = fn:match("^(%d+)%.json$")
+                    if cnum then
+                        local f = io.open(bdir .. "/" .. fn, "r")
+                        if f then
+                            local data = f:read("*a"); f:close()
+                            local pok, parsed = pcall(rj.decode, data)
+                            if pok and type(parsed) == "table" and type(parsed.verses) == "table" then
+                                for _idx, v in ipairs(parsed.verses) do
+                                    if norm_for_search(v.text):find(needle, 1, true) then
+                                        results[#results + 1] = {
+                                            book = book, chapter = tonumber(cnum),
+                                            verse = tonumber(v.verse),
+                                            ref = string.format("%s %s:%s", bname, cnum, tostring(v.verse)),
+                                        }
+                                        if #results >= limit then break end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if #results >= limit then break end
+                end
+            end
+        end
+        if #results >= limit then break end
+    end
+
+    if #results == 0 then
+        UIManager:show(InfoMessage:new{ text = string.format(
+            _("No cached verse in %s contains \"%s\"."), code, query) })
+        return
+    end
+
+    local item_table = {}
+    for _idx, r in ipairs(results) do
+        item_table[#item_table + 1] = { text = r.ref, res = r }
+    end
+    self:closeMenu()
+    self._menu = Menu:new{
+        title = string.format(_("%d matches in %s (cached)"), #results, code),
+        item_table = item_table,
+        is_borderless = true, is_popout = false,
+        width = Screen:getWidth(), height = Screen:getHeight(),
+        onMenuSelect = function(_m, item)
+            if item.res and item.res.book then
+                self:closeMenu()
+                self:openPassage(item.res.book, item.res.chapter, item.res.verse, item.res.verse)
+            end
+        end,
+        close_callback = function() self._menu = nil end,
+    }
+    UIManager:show(self._menu)
+end
+
+-- ---------- translation toggle ----------------------------------------------
+
+function Bible:translationMenu()
+    local items = {}
+    for _idx, t in ipairs(self:getTranslations()) do
+        local via = (t.via == "json") and _("your repo") or _("bible-api.com")
+        items[#items + 1] = {
+            text = string.format("%s — %s (%s)", t.code, t.label, via),
+            checked_func = function() return self:getTranslation() == t.code end,
+            callback = function() self:setTranslation(t.code) end,
+        }
+    end
+    return items
+end
+
+-- ---------- arbitrary-reference fetch (Lectio & reading plan) ---------------
+-- These accept free-form references ("Luke 2:1-20"); they use bible-api.com so
+-- any reference resolves. If the current translation is a json-only one, they
+-- fall back to the World English Bible for the text.
+
+function Bible:bibleApiCode()
+    local rec = self:getTranslationRecord(self:getTranslation())
+    if rec and rec.via == "bibleapi" and rec.api then return rec.api, rec.label end
+    return "web", "World English Bible"
+end
+
+function Bible:fetchPassage(reference)
+    reference = clean(reference)
+    if reference == "" then return nil, _("No reference given.") end
+    local ok_json, rj = pcall(require, "rapidjson")
+    if not ok_json then return nil, _("JSON support unavailable.") end
+    local api, label = self:bibleApiCode()
+    local url = string.format("https://bible-api.com/%s?translation=%s", url_encode_ref(reference), api)
+    local resp, err = http_do{ url = url }
+    if not resp then return nil, string.format(_("Network error: %s"), tostring(err)) end
+    local pok, parsed = pcall(rj.decode, resp)
     if not pok or type(parsed) ~= "table" then
         return nil, _("Could not read the response from the Bible source.")
     end
@@ -182,59 +845,38 @@ function Bible:fetchPassage(reference, translation)
     if not parsed.verses or #parsed.verses == 0 then
         return nil, string.format(_("No verses returned for \"%s\"."), reference)
     end
-
+    local verses = {}
+    for _idx, v in ipairs(parsed.verses) do
+        verses[#verses + 1] = { verse = tonumber(v.verse) or v.verse, text = tostring(v.text or "") }
+    end
     return {
         reference        = parsed.reference or reference,
-        translation_name = parsed.translation_name or self:translationName(translation),
-        translation_id   = translation,
+        translation_name = parsed.translation_name or label,
+        verses           = verses,
         text             = parsed.text or "",
-        verses           = parsed.verses,
     }
 end
 
--- ---------- rendering -------------------------------------------------------
-
-local function clean(s)
-    return (tostring(s or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", ""))
+function Bible:showGenericPassage(passage)
+    local text = string.format("%s  —  %s\n\n%s",
+        passage.reference, passage.translation_name or "", render_paragraph(passage.verses))
+    local s = self:settings()
+    s:saveSetting("last_reference", passage.reference); s:flush()
+    UIManager:show(TextViewer:new{ title = passage.reference, text = text })
 end
 
-local function render_passage(passage)
-    local lines = {}
-    for _ignore, v in ipairs(passage.verses or {}) do
-        local vt = clean(v.text)
-        local n = v.verse
-        if n then
-            lines[#lines + 1] = string.format("%s. %s", tostring(n), vt)
-        else
-            lines[#lines + 1] = vt
-        end
-    end
-    local body = table.concat(lines, "\n")
-    if body == "" then body = clean(passage.text) end
-    return string.format("%s  (%s)\n\n%s",
-        passage.reference, passage.translation_name or passage.translation_id, body)
-end
+-- ---------- AI (Anthropic / OpenAI-compatible, reused from The Daily) --------
 
-function Bible:showPassage(passage)
-    UIManager:show(TextViewer:new{
-        title = passage.reference,
-        text  = render_passage(passage),
-    })
-end
-
--- ---------- AI (Anthropic, reused from The Daily's config) ------------------
-
--- Generic one-shot completion. system/user are plain strings. Returns text|nil.
 function Bible:aiComplete(ai, system, user)
     if not ai or not ai.endpoint or ai.endpoint == "" then return nil end
-    local ok, rapidjson = pcall(require, "rapidjson"); if not ok then return nil end
+    local ok, rj = pcall(require, "rapidjson"); if not ok then return nil end
     local provider = ai.provider
     if not provider then
         provider = ai.endpoint:match("anthropic") and "anthropic" or "openai"
     end
     local body, headers
     if provider == "anthropic" then
-        body = rapidjson.encode({
+        body = rj.encode({
             model = ai.model or "claude-haiku-5-5",
             max_tokens = 1500,
             system = system,
@@ -246,8 +888,8 @@ function Bible:aiComplete(ai, system, user)
             ["x-api-key"]         = ai.api_key or "",
             ["anthropic-version"] = "2023-06-01",
         }
-    else -- openai-compatible
-        body = rapidjson.encode({
+    else
+        body = rj.encode({
             model = ai.model or "gpt-4o-mini",
             messages = {
                 { role = "system", content = system },
@@ -262,7 +904,7 @@ function Bible:aiComplete(ai, system, user)
     end
     local resp, err = http_do{ url = ai.endpoint, method = "POST", body = body, headers = headers }
     if not resp then logger.warn("Bible: AI request failed:", err); return nil end
-    local pok, parsed = pcall(rapidjson.decode, resp)
+    local pok, parsed = pcall(rj.decode, resp)
     if not pok or not parsed then return nil end
     if provider == "anthropic" then
         if parsed.content and parsed.content[1] and parsed.content[1].text then
@@ -289,8 +931,6 @@ local LECTIO_SYSTEM =
     "4. Contemplatio (Contemplate) — an invitation to rest silently in God.\n" ..
     "Warm, unhurried, non-denominational. Plain text only, no markdown."
 
--- ---------- Feature 1: Read passage -----------------------------------------
-
 function Bible:promptReference(title, on_submit)
     local dialog
     dialog = InputDialog:new{
@@ -310,30 +950,6 @@ function Bible:promptReference(title, on_submit)
     if dialog.onShowKeyboard then pcall(function() dialog:onShowKeyboard() end) end
 end
 
-function Bible:readPassage()
-    self:promptReference(_("Read passage"), function(ref)
-        ref = clean(ref)
-        if ref == "" then return end
-        NetworkMgr:runWhenOnline(function()
-            local Trapper = require("ui/trapper")
-            Trapper:wrap(function()
-                Trapper:info(string.format(_("Fetching %s…"), ref))
-                local passage, err = self:fetchPassage(ref, self:getTranslation())
-                Trapper:reset()
-                if not passage then
-                    UIManager:show(InfoMessage:new{ text = err or _("Could not fetch passage.") })
-                    return
-                end
-                local s = self:settings()
-                s:saveSetting("last_reference", passage.reference); s:flush()
-                self:showPassage(passage)
-            end)
-        end)
-    end)
-end
-
--- ---------- Feature 2: Lectio Divina ----------------------------------------
-
 function Bible:lectioForReference(ref)
     ref = clean(ref)
     if ref == "" then return end
@@ -348,7 +964,7 @@ function Bible:lectioForReference(ref)
         local Trapper = require("ui/trapper")
         Trapper:wrap(function()
             Trapper:info(string.format(_("Fetching %s…"), ref))
-            local passage, err = self:fetchPassage(ref, self:getTranslation())
+            local passage, err = self:fetchPassage(ref)
             if not passage then
                 Trapper:reset()
                 UIManager:show(InfoMessage:new{ text = err or _("Could not fetch passage.") })
@@ -363,15 +979,17 @@ function Bible:lectioForReference(ref)
             local guidance = self:aiComplete(ai, LECTIO_SYSTEM, user)
             Trapper:reset()
 
+            local passage_text = render_paragraph(passage.verses)
             local text
             if guidance then
-                text = string.format("%s\n\n%s\n\n%s\n%s",
-                    render_passage(passage),
+                text = string.format("%s  —  %s\n\n%s\n\n%s\n%s",
+                    passage.reference, passage.translation_name, passage_text,
                     "──────────────  Lectio Divina  ──────────────",
                     clean(passage.reference), guidance)
             else
-                text = render_passage(passage) ..
-                    "\n\n" .. _("(AI guidance was unavailable — sit quietly with the passage above.)")
+                text = string.format("%s  —  %s\n\n%s\n\n%s",
+                    passage.reference, passage.translation_name, passage_text,
+                    _("(AI guidance was unavailable — sit quietly with the passage above.)"))
             end
             UIManager:show(TextViewer:new{
                 title = _("Lectio Divina — ") .. passage.reference,
@@ -384,7 +1002,6 @@ end
 function Bible:lectioDivina()
     local last = self:settings():readSetting("last_reference")
     if last and last ~= "" then
-        -- Offer to reuse the last passage, or enter a new one.
         local dialog
         dialog = ButtonDialog:new{
             title = string.format(_("Lectio Divina\n\nUse your last passage?\n%s"), last),
@@ -409,7 +1026,7 @@ function Bible:lectioDivina()
     end
 end
 
--- ---------- Feature 3: Reading plan -----------------------------------------
+-- ---------- reading plan -----------------------------------------------------
 
 function Bible:markRead(date)
     local s = self:settings()
@@ -427,7 +1044,7 @@ function Bible:readingPlan()
     local cfg, created = self:loadConfig()
     if created then
         UIManager:show(InfoMessage:new{ timeout = 4, text = string.format(
-            _("Created a starter reading plan:\n%s\nEdit it over USB to set your own schedule."), CONFIG) })
+            _("Created a starter config (translations + reading plan):\n%s\nEdit it over USB."), CONFIG) })
     end
     local today = os.date("%Y-%m-%d")
     local ref = cfg and cfg.plan and cfg.plan[today] or nil
@@ -449,15 +1066,13 @@ function Bible:readingPlan()
                     local Trapper = require("ui/trapper")
                     Trapper:wrap(function()
                         Trapper:info(string.format(_("Fetching %s…"), ref))
-                        local passage, err = self:fetchPassage(ref, self:getTranslation())
+                        local passage, err = self:fetchPassage(ref)
                         Trapper:reset()
                         if not passage then
                             UIManager:show(InfoMessage:new{ text = err or _("Could not fetch passage.") })
                             return
                         end
-                        local s = self:settings()
-                        s:saveSetting("last_reference", passage.reference); s:flush()
-                        self:showPassage(passage)
+                        self:showGenericPassage(passage)
                     end)
                 end)
             end }},
@@ -482,29 +1097,11 @@ function Bible:readingPlan()
     UIManager:show(dialog)
 end
 
--- ---------- translation picker ----------------------------------------------
-
-function Bible:translationMenu()
-    local current = self:getTranslation()
-    local items = {}
-    for _ignore, t in ipairs(TRANSLATIONS) do
-        items[#items + 1] = {
-            text = t.name .. " (" .. t.id .. ")",
-            checked_func = function() return self:getTranslation() == t.id end,
-            callback = function()
-                local s = self:settings()
-                s:saveSetting("translation", t.id); s:flush()
-            end,
-        }
-    end
-    return items
-end
-
 -- ---------- wiring -----------------------------------------------------------
 
 function Bible:onDispatcherRegisterActions()
     Dispatcher:registerAction("bible_read",
-        { category = "none", event = "BibleRead", title = _("Bible: read passage"), general = true })
+        { category = "none", event = "BibleRead", title = _("Bible: read (browse)"), general = true })
     Dispatcher:registerAction("bible_lectio",
         { category = "none", event = "BibleLectio", title = _("Bible: Lectio Divina"), general = true })
     Dispatcher:registerAction("bible_plan",
@@ -521,25 +1118,24 @@ function Bible:addToMainMenu(menu_items)
         text = _("Bible"),
         sorting_hint = "tools",
         sub_item_table = {
-            { text = _("Read passage"), callback = function() self:readPassage() end },
-            { text = _("Lectio Divina"), callback = function() self:lectioDivina() end },
-            { text = _("Reading plan"), callback = function() self:readingPlan() end },
+            { text = _("Read (browse)"), callback = function() self:bookBrowser() end },
+            { text = _("Search"), callback = function() self:search() end },
             {
-                text_func = function()
-                    return _("Translation: ") .. self:getTranslation()
-                end,
+                text_func = function() return _("Translation: ") .. self:getTranslation() end,
                 sub_item_table_func = function() return self:translationMenu() end,
             },
+            { text = _("Lectio Divina"), callback = function() self:lectioDivina() end },
+            { text = _("Reading plan"), callback = function() self:readingPlan() end },
             { text = _("Where are my files?"), keep_menu_open = true, callback = function()
                 UIManager:show(InfoMessage:new{ text = string.format(
-                    _("Settings & read log:\n%s\n\nReading plan (edit over USB):\n%s\n\nAI key is read from The Daily's config:\n%s"),
-                    SETTINGS_FILE, CONFIG, THEDAILY_CONFIG) })
+                    _("Settings & read log:\n%s\n\nTranslations + plan (edit over USB):\n%s\n\nCached chapters:\n%s\n\nAI key is read from The Daily's config:\n%s"),
+                    SETTINGS_FILE, CONFIG, CACHE_DIR, THEDAILY_CONFIG) })
             end },
         },
     }
 end
 
-function Bible:onBibleRead() self:readPassage(); return true end
+function Bible:onBibleRead() self:bookBrowser(); return true end
 function Bible:onBibleLectio() self:lectioDivina(); return true end
 function Bible:onBiblePlan() self:readingPlan(); return true end
 
