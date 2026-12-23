@@ -1,5 +1,5 @@
 # id	type	version	dist_glob	install_dir
-thedesk.koplugin	koplugin	0.5.0	thedesk.koplugin.zip	/mnt/us/koreader/plugins
+thedesk.koplugin	koplugin	0.6.0	thedesk.koplugin.zip	/mnt/us/koreader/plugins
 thedaily.koplugin	koplugin	0.6.0	thedaily.koplugin.zip	/mnt/us/koreader/plugins
 bible.koplugin	koplugin	0.2.0	bible.koplugin.zip	/mnt/us/koreader/plugins
 workout.koplugin	koplugin	0.2.0	workout.koplugin.zip	/mnt/us/koreader/plugins

@@ -300,7 +300,7 @@ function TheDesk:tileDefs()
             self:closeDesk(); open_folder(NOTES_DIR) end },
         { glyph = "☁", title = _("Sync notes"), action = function()
             self:closeDesk(); self:syncNotes() end },
-        { glyph = "📚", title = _("Library"), action = function()
+        { glyph = "📚", title = _("Books"), action = function()
             self:closeDesk(); open_folder(DOCS_DIR) end },
         { glyph = "🔄", title = _("Updates"), action = function()
             self:closeDesk(); self:checkForUpdates() end },
@@ -312,10 +312,12 @@ function TheDesk:tileDefs()
     }
 end
 
--- one tile = a bordered, rounded card with a big glyph over a title, as a Button
+-- one tile = a bordered, rounded card with a text label, as a Button.
+-- NOTE: no emoji — the e-ink content font lacks many emoji glyphs, so they
+-- rendered as "missing" boxes/question marks. Plain labels always render.
 function TheDesk:makeTile(def, w, h)
     return Button:new{
-        text = def.glyph .. "  " .. def.title,
+        text = def.title,
         width = w,
         height = h,
         align = "center",
@@ -324,19 +326,19 @@ function TheDesk:makeTile(def, w, h)
         margin = 0,
         padding = Size.padding.default,
         text_font_face = "cfont",
-        text_font_size = 20,
-        text_font_bold = false,
+        text_font_size = 22,
+        text_font_bold = true,
         callback = function() def.action() end,
     }
 end
 
-function TheDesk:openDesk()
+function TheDesk:openDesk(page)
     local scr_w, scr_h = Screen:getWidth(), Screen:getHeight()
     local cols   = 2
-    local gap    = Screen:scaleBySize(14)
+    local gap    = Screen:scaleBySize(12)
     local margin = Screen:scaleBySize(20)
     local tile_w = math.floor((scr_w - 2 * margin - (cols - 1) * gap) / cols)
-    local tile_h = Screen:scaleBySize(118)
+    local tile_h = Screen:scaleBySize(104)
 
     -- masthead
     local header = TextBoxWidget:new{
@@ -348,15 +350,34 @@ function TheDesk:openDesk()
         alignment = "center", width = scr_w - 2 * margin, fgcolor = Blitbuffer.COLOR_DARK_GRAY,
     }
 
-    -- tile grid
+    -- figure out how many rows fit on one page, then paginate
+    local top_pad   = Screen:scaleBySize(26)
+    local head_h    = Screen:scaleBySize(46)   -- header
+    local sub_h     = Screen:scaleBySize(26)   -- subhead
+    local head_gap  = Screen:scaleBySize(24)   -- space below masthead
+    local pager_h   = Screen:scaleBySize(62)   -- footer (prev/next)
+    local bot_pad   = Screen:scaleBySize(16)
+    local row_h     = tile_h + gap
+    local avail     = scr_h - top_pad - head_h - sub_h - head_gap - pager_h - bot_pad
+    local rows_pp   = math.max(1, math.floor(avail / row_h))
+    local per_page  = rows_pp * cols
+
     local defs = self:tileDefs()
+    local total_pages = math.max(1, math.ceil(#defs / per_page))
+    page = page or self.page or 1
+    if page < 1 then page = 1 elseif page > total_pages then page = total_pages end
+    self.page = page
+    local start_i = (page - 1) * per_page + 1
+    local end_i   = math.min(#defs, start_i + per_page - 1)
+
+    -- tile grid for this page
     local grid = VerticalGroup:new{ align = "center" }
-    local i = 1
-    while i <= #defs do
+    local i = start_i
+    while i <= end_i do
         local row = HorizontalGroup:new{ align = "center" }
         for c = 1, cols do
             local d = defs[i]
-            if d then
+            if d and i <= end_i then
                 table.insert(row, self:makeTile(d, tile_w, tile_h))
                 if c < cols then table.insert(row, HorizontalSpan:new{ width = gap }) end
             end
@@ -366,14 +387,46 @@ function TheDesk:openDesk()
         table.insert(grid, VerticalSpan:new{ width = gap })
     end
 
+    -- pager footer (only when more than one page)
+    local pager
+    if total_pages > 1 then
+        local btn_w = Screen:scaleBySize(150)
+        local prev = Button:new{
+            text = "‹  " .. _("Prev"), width = btn_w, height = Screen:scaleBySize(48),
+            text_font_face = "cfont", text_font_size = 18, radius = Size.radius.window,
+            enabled = page > 1,
+            callback = function() self:closeDesk(); self:openDesk(page - 1) end,
+        }
+        local label = TextBoxWidget:new{
+            text = _("Page") .. " " .. page .. " / " .. total_pages,
+            face = Font:getFace("cfont", 18), alignment = "center",
+            width = scr_w - 2 * margin - 2 * btn_w - Screen:scaleBySize(24),
+        }
+        local nxt = Button:new{
+            text = _("Next") .. "  ›", width = btn_w, height = Screen:scaleBySize(48),
+            text_font_face = "cfont", text_font_size = 18, radius = Size.radius.window,
+            enabled = page < total_pages,
+            callback = function() self:closeDesk(); self:openDesk(page + 1) end,
+        }
+        pager = HorizontalGroup:new{ align = "center",
+            prev, HorizontalSpan:new{ width = Screen:scaleBySize(12) },
+            CenterContainer:new{ dimen = Geom:new{ w = label:getSize().w, h = Screen:scaleBySize(48) }, label },
+            HorizontalSpan:new{ width = Screen:scaleBySize(12) }, nxt,
+        }
+    end
+
     local content = VerticalGroup:new{ align = "center",
-        VerticalSpan:new{ width = Screen:scaleBySize(28) },
+        VerticalSpan:new{ width = top_pad },
         header,
         VerticalSpan:new{ width = Screen:scaleBySize(4) },
         subhead,
-        VerticalSpan:new{ width = Screen:scaleBySize(26) },
+        VerticalSpan:new{ width = head_gap },
         grid,
     }
+    if pager then
+        table.insert(content, VerticalSpan:new{ width = Screen:scaleBySize(8) })
+        table.insert(content, pager)
+    end
 
     self.desk = FrameContainer:new{
         width = scr_w, height = scr_h,
