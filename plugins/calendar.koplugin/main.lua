@@ -289,7 +289,7 @@ end
 local function occ_line(o)
     local when = o.all_day and _("all-day") or fmt_time(o.hour, o.min)
     local line = string.format("  %-8s %s", when, o.summary or "")
-    if o.recurring then line = line .. " ↻" end
+    if o.recurring then line = line .. " (repeats)" end
     if o.location and o.location ~= "" then line = line .. "\n           @ " .. o.location end
     return line
 end
@@ -343,6 +343,10 @@ end
 
 function Calendar:closeView()
     if self.view then UIManager:close(self.view); self.view = nil end
+    -- return to The Desk home screen (falls through to file manager if not installed)
+    UIManager:nextTick(function()
+        UIManager:broadcastEvent(require("ui/event"):new("ShowTheDesk"))
+    end)
 end
 
 function Calendar:makeButton(label, w, enabled, cb)
@@ -405,14 +409,14 @@ function Calendar:showMonth(y, m)
         alignment = "center", width = math.floor(inner_w * 0.5),
     }
     local nav = HorizontalGroup:new{ align = "center",
-        self:makeButton("‹ " .. _("Prev"), math.floor(inner_w * 0.25), true, function()
+        self:makeButton("< " .. _("Prev"), math.floor(inner_w * 0.25), true, function()
             local ny, nm = y, m - 1; if nm < 1 then nm = 12; ny = ny - 1 end
             self:showMonth(ny, nm)
         end),
         HorizontalSpan:new{ width = gap },
         CenterContainer:new{ dimen = Geom:new{ w = math.floor(inner_w * 0.5), h = Screen:scaleBySize(40) }, title },
         HorizontalSpan:new{ width = gap },
-        self:makeButton(_("Next") .. " ›", math.floor(inner_w * 0.25), true, function()
+        self:makeButton(_("Next") .. " >", math.floor(inner_w * 0.25), true, function()
             local ny, nm = y, m + 1; if nm > 12 then nm = 1; ny = ny + 1 end
             self:showMonth(ny, nm)
         end),

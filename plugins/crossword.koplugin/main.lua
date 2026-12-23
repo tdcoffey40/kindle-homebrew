@@ -583,11 +583,11 @@ function CrosswordView:_panel()
     end
 
     -- control row: direction toggle, backspace, skip, erase
-    local dir_label = (self:effectiveDir() == "across") and _("↔ Across") or _("↕ Down")
+    local dir_label = (self:effectiveDir() == "across") and _("Across") or _("Down")
     local ctrl = {
         { text = dir_label,      cb = function() self:toggleDir() end },
-        { text = _("⌫ Back"),    cb = function() self:backspace() end },
-        { text = _("Skip ▸"),    cb = function() self:skip() end },
+        { text = _("Back"),    cb = function() self:backspace() end },
+        { text = _("Skip"),    cb = function() self:skip() end },
         { text = _("Erase"),     cb = function() self:erase() end },
     }
     table.insert(group, self:_buttonRowFromList(ctrl, self.ctrl_h, 4, false, 18))
@@ -855,7 +855,7 @@ function CrosswordView:moreMenu()
                  .. "is shaded light. Tap the selected cell again to switch\n"
                  .. "Across/Down.\n\n"
                  .. "Use the on-screen A–Z buttons to type — each letter fills the\n"
-                 .. "selected cell and moves to the next. ⌫ Back erases, Skip moves\n"
+                 .. "selected cell and moves to the next. Back erases, Skip moves\n"
                  .. "on, Erase clears the cell.\n\n"
                  .. "Check marks wrong cells with a thick border. Reveal fills the\n"
                  .. "selected cell. Progress saves automatically.") })
@@ -921,6 +921,10 @@ end
 -- hardware back / menu keys close the view too (if any are present)
 function CrosswordView:onCloseWidget()
     pcall(function() self:saveProgress() end)
+    -- return to The Desk home screen (falls through to file manager if not installed)
+    UIManager:nextTick(function()
+        UIManager:broadcastEvent(require("ui/event"):new("ShowTheDesk"))
+    end)
 end
 
 -- ============================================================================
@@ -952,7 +956,7 @@ function Crossword:onShowCrossword() self:openPicker(); return true end
 
 -- list available puzzles: built-in sample + *.ipuz in CROSS_DIR
 function Crossword:listPuzzles()
-    local items = { { label = _("▶  Built-in sample (5×5)"), sample = true } }
+    local items = { { label = _("Built-in sample (5x5)"), sample = true } }
     if lfs.attributes(CROSS_DIR, "mode") == "directory" then
         local files = {}
         for f in lfs.dir(CROSS_DIR) do
@@ -960,7 +964,7 @@ function Crossword:listPuzzles()
         end
         table.sort(files)
         for _fi = 1, #files do
-            items[#items + 1] = { label = "📄  " .. files[_fi], path = CROSS_DIR .. "/" .. files[_fi] }
+            items[#items + 1] = { label = files[_fi], path = CROSS_DIR .. "/" .. files[_fi] }
         end
     end
     return items

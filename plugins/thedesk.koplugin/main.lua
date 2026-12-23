@@ -277,38 +277,38 @@ function TheDesk:tileDefs()
     local at_startup = self:settings():isTrue("at_startup")
     return {
         -- Custom apps first
-        { glyph = "📰", title = _("The Daily"), action = function()
+        { title = _("The Daily"), action = function()
             self:fire("GenerateTheDaily", _("The Daily plugin isn't installed.")) end },
-        { glyph = "🗓️", title = _("Planner"), action = function()
+        { title = _("Planner"), action = function()
             self:fire("PlannerOpen", _("The Planner plugin isn't installed.")) end },
-        { glyph = "📖", title = _("Bible"), action = function()
+        { title = _("Bible"), action = function()
             self:fire("BibleRead", _("The Bible plugin isn't installed.")) end },
-        { glyph = "🕯️", title = _("Lectio"), action = function()
+        { title = _("Lectio"), action = function()
             self:fire("BibleLectio", _("The Bible plugin isn't installed.")) end },
-        { glyph = "🏋️", title = _("Workout"), action = function()
+        { title = _("Workout"), action = function()
             self:fire("WorkoutOpen", _("The Workout plugin isn't installed.")) end },
-        { glyph = "🧩", title = _("Crossword"), action = function()
+        { title = _("Crossword"), action = function()
             self:fire("ShowCrossword", _("The Crossword plugin isn't installed.")) end },
-        { glyph = "✏️", title = _("Sketch"), action = function()
+        { title = _("Sketch"), action = function()
             self:fire("SketchOpen", _("The Sketch plugin isn't installed.")) end },
-        { glyph = "📅", title = _("Calendar"), action = function()
+        { title = _("Calendar"), action = function()
             self:fire("ShowCalendar", _("The Calendar plugin isn't installed.")) end },
         -- Notes + utilities
-        { glyph = "✍️", title = _("New note"), action = function()
+        { title = _("New note"), action = function()
             self:closeDesk(); self:newNote() end },
-        { glyph = "📓", title = _("Notes"), action = function()
+        { title = _("Notes"), action = function()
             self:closeDesk(); open_folder(NOTES_DIR) end },
-        { glyph = "☁", title = _("Sync notes"), action = function()
+        { title = _("Sync notes"), action = function()
             self:closeDesk(); self:syncNotes() end },
-        { glyph = "📚", title = _("Books"), action = function()
+        { title = _("Books"), action = function()
             self:closeDesk(); open_folder(DOCS_DIR) end },
-        { glyph = "🔄", title = _("Updates"), action = function()
+        { title = _("Updates"), action = function()
             self:closeDesk(); self:checkForUpdates() end },
-        { glyph = "⚙️", title = (at_startup and _("Home: ON") or _("Home: OFF")), action = function()
+        { title = (at_startup and _("Home: ON") or _("Home: OFF")), action = function()
             local s = self:settings(); s:toggle("at_startup"); s:flush()
             self:closeDesk(); self:openDesk()  -- reopen so the label reflects the new state
         end },
-        { glyph = "✕", title = _("Close"), action = function() self:closeDesk() end },
+        { title = _("Close"), action = function() self:closeDesk() end },
     }
 end
 
@@ -392,7 +392,7 @@ function TheDesk:openDesk(page)
     if total_pages > 1 then
         local btn_w = Screen:scaleBySize(150)
         local prev = Button:new{
-            text = "‹  " .. _("Prev"), width = btn_w, height = Screen:scaleBySize(48),
+            text = _("Prev"), width = btn_w, height = Screen:scaleBySize(48),
             text_font_face = "cfont", text_font_size = 18, radius = Size.radius.window,
             enabled = page > 1,
             callback = function() self:closeDesk(); self:openDesk(page - 1) end,
@@ -403,7 +403,7 @@ function TheDesk:openDesk(page)
             width = scr_w - 2 * margin - 2 * btn_w - Screen:scaleBySize(24),
         }
         local nxt = Button:new{
-            text = _("Next") .. "  ›", width = btn_w, height = Screen:scaleBySize(48),
+            text = _("Next"), width = btn_w, height = Screen:scaleBySize(48),
             text_font_face = "cfont", text_font_size = 18, radius = Size.radius.window,
             enabled = page < total_pages,
             callback = function() self:closeDesk(); self:openDesk(page + 1) end,

@@ -601,7 +601,7 @@ end
 
 function Bible:chapterBrowser(book)
     self:closeMenu()
-    local item_table = { { text = "‹ " .. _("Books"), back = true } }
+    local item_table = { { text = "< " .. _("Books"), back = true } }
     for c = 1, book.chapters do
         item_table[#item_table + 1] = { text = string.format(_("Chapter %d"), c), chapter = c }
     end
@@ -622,7 +622,7 @@ end
 function Bible:verseBrowser(book, chapter)
     self:closeMenu()
     local item_table = {
-        { text = "‹ " .. string.format(_("%s chapters"), book.name), back = true },
+        { text = "< " .. string.format(_("%s chapters"), book.name), back = true },
         { text = _("All verses"), all = true },
         { text = _("Choose verse range…"), range = true },
     }
@@ -867,9 +867,14 @@ end
 
 -- ---------- AI (Anthropic / OpenAI-compatible, reused from The Daily) --------
 
+-- Returns (text) on success, or (nil, reason) with a human-readable failure
+-- reason so callers can tell the user WHY the AI didn't answer.
 function Bible:aiComplete(ai, system, user)
-    if not ai or not ai.endpoint or ai.endpoint == "" then return nil end
-    local ok, rj = pcall(require, "rapidjson"); if not ok then return nil end
+    if not ai or not ai.endpoint or ai.endpoint == "" then
+        return nil, _("no AI endpoint configured")
+    end
+    local ok, rj = pcall(require, "rapidjson")
+    if not ok then return nil, _("JSON support unavailable") end
     local provider = ai.provider
     if not provider then
         provider = ai.endpoint:match("anthropic") and "anthropic" or "openai"
@@ -902,21 +907,35 @@ function Bible:aiComplete(ai, system, user)
             ["Authorization"]  = "Bearer " .. (ai.api_key or ""),
         }
     end
-    local resp, err = http_do{ url = ai.endpoint, method = "POST", body = body, headers = headers }
-    if not resp then logger.warn("Bible: AI request failed:", err); return nil end
+    local resp, code = http_do{ url = ai.endpoint, method = "POST", body = body, headers = headers }
+    if not resp then
+        -- socket/TLS-level failure (the Kindle's old TLS stack often can't reach
+        -- api.anthropic.com directly — routing through a Cloudflare Worker fixes it)
+        logger.warn("Bible: AI request failed:", code)
+        return nil, string.format(_("network/TLS error: %s"), tostring(code))
+    end
     local pok, parsed = pcall(rj.decode, resp)
-    if not pok or not parsed then return nil end
+    if not pok or not parsed then
+        return nil, string.format(_("bad AI response (HTTP %s)"), tostring(code))
+    end
     if provider == "anthropic" then
         if parsed.content and parsed.content[1] and parsed.content[1].text then
             return parsed.content[1].text
         end
-        if parsed.error then logger.warn("Bible: Anthropic error:", parsed.error.message) end
-        return nil
+        if parsed.error then
+            logger.warn("Bible: Anthropic error:", parsed.error.message)
+            return nil, string.format(_("API error (%s): %s"),
+                tostring(parsed.error.type or code), tostring(parsed.error.message or ""))
+        end
+        return nil, string.format(_("unexpected AI response (HTTP %s)"), tostring(code))
     else
         if parsed.choices and parsed.choices[1] and parsed.choices[1].message then
             return parsed.choices[1].message.content
         end
-        return nil
+        if parsed.error then
+            return nil, string.format(_("API error: %s"), tostring(parsed.error.message or code))
+        end
+        return nil, string.format(_("unexpected AI response (HTTP %s)"), tostring(code))
     end
 end
 
@@ -976,7 +995,7 @@ function Bible:lectioForReference(ref)
             Trapper:info(_("Preparing your Lectio Divina…"))
             local user = string.format("Passage: %s (%s)\n\n%s",
                 passage.reference, passage.translation_name, clean(passage.text))
-            local guidance = self:aiComplete(ai, LECTIO_SYSTEM, user)
+            local guidance, aierr = self:aiComplete(ai, LECTIO_SYSTEM, user)
             Trapper:reset()
 
             local passage_text = render_paragraph(passage.verses)
@@ -989,7 +1008,8 @@ function Bible:lectioForReference(ref)
             else
                 text = string.format("%s  —  %s\n\n%s\n\n%s",
                     passage.reference, passage.translation_name, passage_text,
-                    _("(AI guidance was unavailable — sit quietly with the passage above.)"))
+                    string.format(_("(AI guidance unavailable: %s.\nSit quietly with the passage above.)"),
+                        aierr or _("unknown error")))
             end
             UIManager:show(TextViewer:new{
                 title = _("Lectio Divina — ") .. passage.reference,
@@ -1055,7 +1075,7 @@ function Bible:readingPlan()
         return
     end
 
-    local read_mark = self:isRead(today) and _("  ✓ read") or ""
+    local read_mark = self:isRead(today) and _("  (read)") or ""
     local dialog
     dialog = ButtonDialog:new{
         title = string.format(_("Reading plan · %s\n\n%s%s"), today, ref, read_mark),
@@ -1088,7 +1108,7 @@ function Bible:readingPlan()
                 else
                     self:markRead(today)
                     UIManager:show(InfoMessage:new{ timeout = 2,
-                        text = string.format(_("Marked %s as read. 🙏"), ref) })
+                        text = string.format(_("Marked %s as read."), ref) })
                 end
             end }},
             {{ text = _("Close"), callback = function() UIManager:close(dialog) end }},

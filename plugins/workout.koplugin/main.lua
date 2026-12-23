@@ -478,6 +478,10 @@ end
 
 function WorkoutRunner:onCloseWidget()
     UIManager:unschedule(self._tick)
+    -- return to The Desk home screen (falls through to file manager if not installed)
+    UIManager:nextTick(function()
+        UIManager:broadcastEvent(require("ui/event"):new("ShowTheDesk"))
+    end)
 end
 
 -- ============================================================================

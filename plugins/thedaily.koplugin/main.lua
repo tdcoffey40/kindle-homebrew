@@ -419,7 +419,7 @@ function TheDaily:buildIssue(cfg)
                 toc[#toc+1] = string.format('<li><a href="#%s">%s</a> <small>— %s</small></li>',
                     anchor, escape_html(a.title), escape_html(a.source))
                 local src_link = a.link ~= "" and string.format(
-                    '<p><small><a href="%s">source ↗</a></small></p>', escape_html(a.link)) or ""
+                    '<p><small><a href="%s">source</a></small></p>', escape_html(a.link)) or ""
                 bodies[#bodies+1] = string.format(
                     '<h3 id="%s">%s</h3>\n<p><small>%s</small></p>\n%s%s<hr/>',
                     anchor, escape_html(a.title), escape_html(a.source), a.html, src_link)

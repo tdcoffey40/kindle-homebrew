@@ -460,6 +460,10 @@ end
 
 function SketchCanvas:onCloseWidget()
     if self.canvas_bb and self.canvas_bb.free then pcall(function() self.canvas_bb:free() end) end
+    -- return to The Desk home screen (falls through to file manager if not installed)
+    UIManager:nextTick(function()
+        UIManager:broadcastEvent(require("ui/event"):new("ShowTheDesk"))
+    end)
 end
 
 -- ============================================================================
@@ -525,7 +529,7 @@ function Sketch:openGallery()
     mkdir_p(APP_DIR)
     local saved = self:listSketches()
     local item_table = {
-        { text = _("➕  New sketch"),
+        { text = _("New sketch"),
           callback = function()
               if self._gallery then UIManager:close(self._gallery); self._gallery = nil end
               self:newSketch()
@@ -533,7 +537,7 @@ function Sketch:openGallery()
     }
     for _idx, s in ipairs(saved) do
         item_table[#item_table + 1] = {
-            text = "✎  " .. s.stem,
+            text = s.stem,
             callback = function()
                 if self._gallery then UIManager:close(self._gallery); self._gallery = nil end
                 self:openSketchFile(s.path, s.stem)

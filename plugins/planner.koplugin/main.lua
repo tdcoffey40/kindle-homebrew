@@ -474,6 +474,10 @@ end
 
 function Planner:closeView()
     if self.view then UIManager:close(self.view); self.view = nil end
+    -- return to The Desk home screen (falls through to file manager if not installed)
+    UIManager:nextTick(function()
+        UIManager:broadcastEvent(Event:new("ShowTheDesk"))
+    end)
 end
 
 -- small section label
@@ -577,7 +581,7 @@ function Planner:buildContent(inner_w)
         })
     end
     table.insert(content, VerticalSpan:new{ width = Screen:scaleBySize(4) })
-    table.insert(content, self:btn(_("➕ Add task"), inner_w, function() self:addTask() end))
+    table.insert(content, self:btn(_("Add task"), inner_w, function() self:addTask() end))
     table.insert(content, VerticalSpan:new{ width = gap })
 
     -- 4. Notes
@@ -590,15 +594,15 @@ function Planner:buildContent(inner_w)
         text = preview, face = Font:getFace("cfont", 16), alignment = "left", width = inner_w,
     })
     table.insert(content, VerticalSpan:new{ width = Screen:scaleBySize(4) })
-    table.insert(content, self:btn(_("✎ Edit notes"), inner_w, function() self:editNotes() end))
+    table.insert(content, self:btn(_("Edit notes"), inner_w, function() self:editNotes() end))
     table.insert(content, VerticalSpan:new{ width = gap })
 
     -- footer actions
     local bw = math.floor((inner_w - gap) / 2)
     table.insert(content, HorizontalGroup:new{ align = "center",
-        self:btn(_("🔄 Refresh agenda"), bw, function() self:fetchAgenda() end),
+        self:btn(_("Refresh agenda"), bw, function() self:fetchAgenda() end),
         HorizontalSpan:new{ width = gap },
-        self:btn(_("✕ Close"), bw, function() self:closeView() end),
+        self:btn(_("Close"), bw, function() self:closeView() end),
     })
 
     return content
