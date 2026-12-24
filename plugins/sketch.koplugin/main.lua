@@ -1,5 +1,5 @@
 --[[--
-Sketch — a finger-drawing sketch pad for e-ink Kindles.
+Sketch — a finger-drawing notes pad for e-ink Kindles.
 
 This device has NO stylus/pen digitizer, so you draw with a FINGER. e-ink refresh
 is slow, so inking is done with fast/partial refresh: strokes look a little chunky
@@ -7,21 +7,30 @@ and lag the finger slightly. That is a hardware limitation, not a bug.
 
 How it works
   * A full-screen InputContainer (covers_fullscreen) owns an offscreen 8bpp grey
-    Blitbuffer `canvas_bb` sized to the drawing area. All drawing happens into
-    that buffer; paintTo() blits it to the screen each repaint.
+    Blitbuffer `canvas_bb` sized to the WHOLE screen. All drawing happens into that
+    buffer; paintTo() blits it to the screen each repaint.
+  * The toolbar FLOATS over the bottom of the page, painted on top of the canvas.
+    Tapping it never draws (the drawing gesture range excludes the toolbar strip).
+    "Hide" collapses it to a thin "Tools" strip so you can write on the full page.
   * Finger input: a finger-down (touch/hold) starts a stroke; pan events drag it
-    (points are interpolated so the line is continuous); pan_release/swipe ends
-    it. A plain tap stamps a single dot. During a stroke we blit only the changed
+    (points are interpolated so the line is continuous); pan_release/swipe ends it.
+    A plain tap stamps a single dot. During a stroke we blit only the changed
     sub-region straight to the framebuffer and Screen:refreshFast() it, so inking
-    stays responsive.
-  * Toolbar buttons sit BELOW the canvas (outside the draw region) so tapping them
-    never draws: Pen thickness (Thin/Med/Thick), Eraser, Undo, Clear, Save, Close.
+    stays responsive. When a dialog closes we do a full (flashing) refresh so the
+    e-ink panel clears any ghost of the overlay.
 
-Saving
-  * PNG  -> /mnt/us/documents/Sketches/<timestamp>.png   (canvas_bb:writePNG, with
-    a Screen:shot fallback if PNG export is unavailable)
-  * strokes vector JSON -> /mnt/us/apps/sketch/<timestamp>.strokes.json  (so a
-    sketch can be reopened and edited). The two share the same <timestamp> stem.
+Saving / Notes
+  * PNG  -> /mnt/us/documents/Sketches/<stem>.png   (canvas_bb:writePNG, with a
+    Screen:shot fallback). strokes vector JSON -> /mnt/us/apps/sketch/<stem>.strokes.json
+    (so a sketch can be reopened and edited). Both share the same <stem>.
+  * "To Text" sends the page image to the AI (vision) to transcribe the handwriting,
+    opens the result in an editable dialog, and "Save to Notes" writes it as a real
+    note to /mnt/us/documents/Notes/<stem>.md — the same store The Desk's Notes
+    reads. So a handwritten sketch becomes a text note.
+
+The AI endpoint/key/model are read from The Daily's config.lua [ai] block (never
+hardcoded). The Kindle's old TLS stack needs modern negotiation forced on to reach
+api.anthropic.com — see http_do.
 
 Gallery: the menu lists saved .strokes.json files to reopen, plus "New sketch".
 The Desk launcher fires the "SketchOpen" event to open a fresh canvas.
@@ -47,8 +56,10 @@ local lfs             = require("libs/libkoreader-lfs")
 local logger          = require("logger")
 local _               = require("gettext")
 
-local SKETCH_DIR = "/mnt/us/documents/Sketches"   -- PNG exports (user-visible)
-local APP_DIR    = "/mnt/us/apps/sketch"          -- stroke JSON (reopenable)
+local SKETCH_DIR      = "/mnt/us/documents/Sketches"   -- PNG exports (user-visible)
+local NOTES_DIR       = "/mnt/us/documents/Notes"      -- transcribed text notes
+local APP_DIR         = "/mnt/us/apps/sketch"          -- stroke JSON (reopenable)
+local THEDAILY_CONFIG = "/mnt/us/apps/thedaily/config.lua"  -- reused for its [ai] block
 
 -- ============================================================================
 -- small helpers
@@ -60,8 +71,8 @@ local function mkdir_p(path)
     return lfs.attributes(path, "mode") == "directory"
 end
 
-local function read_file(p)
-    local f = io.open(p, "r"); if not f then return nil end
+local function read_file(p, mode)
+    local f = io.open(p, mode or "r"); if not f then return nil end
     local s = f:read("*a"); f:close(); return s
 end
 
@@ -101,6 +112,136 @@ local PEN = { { label = _("Thin"),  r = 2 },
               { label = _("Thick"), r = 7 } }
 
 -- ============================================================================
+-- AI transcription (vision) — Anthropic / OpenAI, reused shape from The Daily
+-- ============================================================================
+
+-- HTTP with the Kindle TLS fix: the device's old luasec defaults to an outdated
+-- protocol + strict cert verify that api.anthropic.com rejects, so for https we
+-- force modern negotiation and skip verification.
+local function http_do(opts)
+    local requester
+    if opts.url:match("^https://") then
+        local ok, m = pcall(require, "ssl.https"); requester = ok and m or require("socket.http")
+    else
+        requester = require("socket.http")
+    end
+    local ltn12 = require("ltn12")
+    local chunks = {}
+    local req = { url = opts.url, method = opts.method or "GET", headers = opts.headers,
+                  sink = ltn12.sink.table(chunks) }
+    if opts.body then req.source = ltn12.source.string(opts.body) end
+    if opts.url:match("^https://") then
+        req.protocol = "any"; req.options = "all"; req.verify = "none"
+    end
+    local ok, code = requester.request(req)
+    if not ok then return nil, tostring(code) end
+    return table.concat(chunks), code
+end
+
+-- Base64-encode raw bytes using luasocket's C mime filter (fast enough for a
+-- multi-hundred-KB PNG; a pure-Lua encoder would take many seconds on this CPU).
+local function b64_bytes(data)
+    if not data or #data == 0 then return nil end
+    local ok, mime = pcall(require, "mime")
+    if not ok or not mime then return nil end
+    local ltn12 = require("ltn12")
+    local out = {}
+    local okp = pcall(function()
+        ltn12.pump.all(ltn12.source.string(data),
+            ltn12.sink.chain(mime.encode("base64"), ltn12.sink.table(out)))
+    end)
+    if not okp then return nil end
+    return (table.concat(out):gsub("%s", ""))
+end
+
+local function load_ai()
+    local chunk = loadfile(THEDAILY_CONFIG)
+    if not chunk then return nil end
+    local ok, cfg = pcall(chunk)
+    if not ok or type(cfg) ~= "table" then return nil end
+    return cfg.ai
+end
+
+local TRANSCRIBE_SYSTEM = "You are a precise handwriting transcriber. Transcribe the handwritten note in the image into plain text. Preserve line breaks, bullet points and list structure. Output ONLY the transcribed text — no preamble, no commentary, no markdown code fences. If a word is illegible, write [?]."
+
+-- Returns (text) on success or (nil, reason) with a human-readable failure.
+local function transcribe(ai, b64)
+    if not ai or not ai.endpoint or ai.endpoint == "" then
+        return nil, _("no AI endpoint configured (add an [ai] block to The Daily's config)")
+    end
+    local ok, rj = pcall(require, "rapidjson")
+    if not ok then return nil, _("JSON support unavailable") end
+    local provider = ai.provider or (ai.endpoint:match("anthropic") and "anthropic" or "openai")
+
+    local body, headers
+    if provider == "anthropic" then
+        body = rj.encode({
+            model = ai.model or "claude-haiku-5-5",
+            max_tokens = 2000,
+            system = TRANSCRIBE_SYSTEM,
+            messages = { {
+                role = "user",
+                content = {
+                    { type = "image",
+                      source = { type = "base64", media_type = "image/png", data = b64 } },
+                    { type = "text", text = "Transcribe this handwritten note to plain text." },
+                },
+            } },
+        })
+        headers = {
+            ["Content-Type"]      = "application/json",
+            ["Content-Length"]    = tostring(#body),
+            ["x-api-key"]         = ai.api_key or "",
+            ["anthropic-version"] = "2023-06-01",
+        }
+    else
+        body = rj.encode({
+            model = ai.vision_model or ai.model or "gpt-4o-mini",
+            messages = {
+                { role = "system", content = TRANSCRIBE_SYSTEM },
+                { role = "user", content = {
+                    { type = "text", text = "Transcribe this handwritten note to plain text." },
+                    { type = "image_url",
+                      image_url = { url = "data:image/png;base64," .. b64 } },
+                } },
+            },
+        })
+        headers = {
+            ["Content-Type"]   = "application/json",
+            ["Content-Length"] = tostring(#body),
+            ["Authorization"]  = "Bearer " .. (ai.api_key or ""),
+        }
+    end
+
+    local resp, code = http_do{ url = ai.endpoint, method = "POST", body = body, headers = headers }
+    if not resp then
+        logger.warn("sketch: AI request failed:", code)
+        return nil, string.format(_("network/TLS error: %s"), tostring(code))
+    end
+    local pok, parsed = pcall(rj.decode, resp)
+    if not pok or not parsed then
+        return nil, string.format(_("bad AI response (HTTP %s)"), tostring(code))
+    end
+    if provider == "anthropic" then
+        if parsed.content and parsed.content[1] and parsed.content[1].text then
+            return parsed.content[1].text
+        end
+        if parsed.error then
+            return nil, string.format(_("API error (%s): %s"),
+                tostring(parsed.error.type or code), tostring(parsed.error.message or ""))
+        end
+    else
+        if parsed.choices and parsed.choices[1] and parsed.choices[1].message then
+            return parsed.choices[1].message.content
+        end
+        if parsed.error then
+            return nil, string.format(_("API error: %s"), tostring(parsed.error.message or code))
+        end
+    end
+    return nil, string.format(_("unexpected AI response (HTTP %s)"), tostring(code))
+end
+
+-- ============================================================================
 -- SketchCanvas — the full-screen drawing surface
 -- ============================================================================
 
@@ -108,7 +249,8 @@ local SketchCanvas = InputContainer:extend{
     pen_idx = 2,          -- index into PEN
     erase   = false,
     strokes = nil,        -- list of { r=, erase=, points={ {x=,y=}, ... } }
-    stem    = nil,        -- <timestamp> stem if reopened from gallery
+    stem    = nil,        -- <stem> if reopened from gallery
+    toolbar_visible = true,
 }
 
 function SketchCanvas:init()
@@ -117,12 +259,14 @@ function SketchCanvas:init()
 
     self.screen_w = Screen:getWidth()
     self.screen_h = Screen:getHeight()
-    self.toolbar_h = Screen:scaleBySize(72)
+    self.bar_h_full = Screen:scaleBySize(64)
+    self.bar_h_mini = Screen:scaleBySize(40)
+
+    -- the canvas buffer is the WHOLE screen; the toolbar floats over the bottom.
     self.canvas_x = 0
     self.canvas_y = 0
     self.canvas_w = self.screen_w
-    self.canvas_h = self.screen_h - self.toolbar_h
-    if self.canvas_h < 1 then self.canvas_h = self.screen_h end
+    self.canvas_h = self.screen_h
 
     -- offscreen 8bpp grey canvas (fallback to default type if TYPE_BB8 absent)
     local ok, bb = pcall(function()
@@ -137,26 +281,41 @@ function SketchCanvas:init()
     -- in-progress stroke bookkeeping
     self.cur = nil
     self.last_x, self.last_y = nil, nil
+    self.drawing = false
 
     self.dimen = Geom:new{ x = 0, y = 0, w = self.screen_w, h = self.screen_h }
-    local canvas_range = Geom:new{ x = self.canvas_x, y = self.canvas_y,
-                                   w = self.canvas_w, h = self.canvas_h }
-    local full_range = Geom:new{ x = 0, y = 0, w = self.screen_w, h = self.screen_h }
-    self.ges_events = {
-        -- finger-down starts a stroke (only inside the canvas, not the toolbar)
-        Touch      = { GestureRange:new{ ges = "touch",       range = canvas_range } },
-        Hold       = { GestureRange:new{ ges = "hold",        range = canvas_range } },
-        HoldPan    = { GestureRange:new{ ges = "hold_pan",    range = full_range } },
-        HoldRelease= { GestureRange:new{ ges = "hold_release",range = full_range } },
-        -- drag + end can wander anywhere once started
-        Pan        = { GestureRange:new{ ges = "pan",         range = full_range } },
-        PanRelease = { GestureRange:new{ ges = "pan_release", range = full_range } },
-        Swipe      = { GestureRange:new{ ges = "swipe",       range = full_range } },
-        Tap        = { GestureRange:new{ ges = "tap",         range = canvas_range } },
-    }
 
     -- render any reopened strokes onto the fresh canvas
     if #self.strokes > 0 then self:renderAll() end
+
+    self:applyGeometry()
+end
+
+-- toolbar height for the current state
+function SketchCanvas:_barH()
+    return self.toolbar_visible and self.bar_h_full or self.bar_h_mini
+end
+
+-- (re)compute the drawable height + gesture ranges + widget tree. Call whenever
+-- the toolbar is shown/hidden or its labels change.
+function SketchCanvas:applyGeometry()
+    self.drawable_h = self.screen_h - self:_barH()
+    if self.drawable_h < 1 then self.drawable_h = self.screen_h end
+
+    local draw_range = Geom:new{ x = 0, y = 0, w = self.screen_w, h = self.drawable_h }
+    local full_range = Geom:new{ x = 0, y = 0, w = self.screen_w, h = self.screen_h }
+    self.ges_events = {
+        -- finger-down starts a stroke only inside the drawable area (not the bar)
+        Touch       = { GestureRange:new{ ges = "touch",        range = draw_range } },
+        Hold        = { GestureRange:new{ ges = "hold",         range = draw_range } },
+        Tap         = { GestureRange:new{ ges = "tap",          range = draw_range } },
+        -- drag + end can wander anywhere once a stroke is started
+        HoldPan     = { GestureRange:new{ ges = "hold_pan",     range = full_range } },
+        HoldRelease = { GestureRange:new{ ges = "hold_release", range = full_range } },
+        Pan         = { GestureRange:new{ ges = "pan",          range = full_range } },
+        PanRelease  = { GestureRange:new{ ges = "pan_release",  range = full_range } },
+        Swipe       = { GestureRange:new{ ges = "swipe",        range = full_range } },
+    }
 
     self[1] = self:_build()
 end
@@ -185,17 +344,25 @@ function SketchCanvas:_penLabel()
     return string.format("%s %s", _("Pen:"), PEN[self.pen_idx].label)
 end
 
+-- Build the floating toolbar row for the current state.
 function SketchCanvas:_toolbar()
-    local defs = {
-        { text = self:_penLabel(),
-          cb = function() self:cyclePen() end },
-        { text = self.erase and _("Erase: ON") or _("Eraser"),
-          cb = function() self:toggleErase() end },
-        { text = _("Undo"),  cb = function() self:undo() end },
-        { text = _("Clear"), cb = function() self:confirmClear() end },
-        { text = _("Save"),  cb = function() self:save() end },
-        { text = _("Close"), cb = function() self:onClose() end },
-    }
+    local defs
+    if self.toolbar_visible then
+        defs = {
+            { text = self:_penLabel(),                              cb = function() self:cyclePen() end },
+            { text = self.erase and _("Erase: ON") or _("Erase"),   cb = function() self:toggleErase() end },
+            { text = _("Undo"),    cb = function() self:undo() end },
+            { text = _("Clear"),   cb = function() self:confirmClear() end },
+            { text = _("To Text"), cb = function() self:toText() end },
+            { text = _("Save"),    cb = function() self:save() end },
+            { text = _("Hide"),    cb = function() self:setToolbar(false) end },
+            { text = _("Close"),   cb = function() self:onClose() end },
+        }
+    else
+        defs = {
+            { text = _("Tools"),   cb = function() self:setToolbar(true) end },
+        }
+    end
     local n = #defs
     local spacing = Screen:scaleBySize(4)
     local bw = math.floor((self.screen_w - (n + 1) * spacing) / n)
@@ -205,11 +372,11 @@ function SketchCanvas:_toolbar()
         table.insert(row, Button:new{
             text = d.text,
             width = bw,
-            height = self.toolbar_h - Screen:scaleBySize(6),
+            height = self:_barH() - Screen:scaleBySize(6),
             bordersize = Screen:scaleBySize(1),
             radius = 0,
             text_font_face = "cfont",
-            text_font_size = 17,
+            text_font_size = self.toolbar_visible and 16 or 17,
             callback = d.cb,
         })
         if i < n then table.insert(row, HorizontalSpan:new{ width = spacing }) end
@@ -218,30 +385,39 @@ function SketchCanvas:_toolbar()
     return row
 end
 
--- The widget tree is just a tall spacer (where the canvas blits) + the toolbar.
+-- The widget tree is a tall spacer (where the canvas shows through) + toolbar.
 function SketchCanvas:_build()
     return VerticalGroup:new{
         align = "left",
-        VerticalSpan:new{ width = self.canvas_h },
+        VerticalSpan:new{ width = self.drawable_h },
         VerticalSpan:new{ width = Screen:scaleBySize(3) },
         self:_toolbar(),
     }
 end
 
--- Paint the toolbar via the normal container, then blit the canvas over the top
--- region so finger ink shows. A hairline separates canvas from toolbar.
+-- Blit the canvas over the whole screen, then paint the floating toolbar strip
+-- (white backing + hairline + buttons) on top of it.
 function SketchCanvas:paintTo(bb, x, y)
-    bb:paintRect(x, y, self.screen_w, self.screen_h, Blitbuffer.COLOR_WHITE)
-    InputContainer.paintTo(self, bb, x, y)
     bb:blitFrom(self.canvas_bb, x + self.canvas_x, y + self.canvas_y,
                 0, 0, self.canvas_w, self.canvas_h)
-    bb:paintRect(x, y + self.canvas_h, self.screen_w, Screen:scaleBySize(1),
+    -- toolbar backing strip
+    local strip_h = self.screen_h - self.drawable_h
+    bb:paintRect(x, y + self.drawable_h, self.screen_w, strip_h, Blitbuffer.COLOR_WHITE)
+    bb:paintRect(x, y + self.drawable_h, self.screen_w, Screen:scaleBySize(1),
                  Blitbuffer.COLOR_BLACK)
+    -- buttons (the VerticalGroup spacer pushes them down to drawable_h)
+    InputContainer.paintTo(self, bb, x, y)
 end
 
-function SketchCanvas:rebuildToolbar()
-    self[1] = self:_build()
-    UIManager:setDirty(self, "ui")
+-- repaint the whole surface with a flashing full refresh (clears e-ink ghosts)
+function SketchCanvas:fullRefresh()
+    UIManager:setDirty(self, "full")
+end
+
+function SketchCanvas:setToolbar(visible)
+    self.toolbar_visible = visible
+    self:applyGeometry()
+    self:fullRefresh()
 end
 
 -- ---- live refresh of just the changed region ------------------------------
@@ -249,18 +425,19 @@ end
 function SketchCanvas:refreshRegion(x0, y0, x1, y1, r)
     local pad = r + 2
     local minx = clamp(math.min(x0, x1) - pad, 0, self.canvas_w)
-    local miny = clamp(math.min(y0, y1) - pad, 0, self.canvas_h)
     local maxx = clamp(math.max(x0, x1) + pad, 0, self.canvas_w)
-    local maxy = clamp(math.max(y0, y1) + pad, 0, self.canvas_h)
+    -- never fast-refresh into the floating toolbar strip
+    local miny = clamp(math.min(y0, y1) - pad, 0, self.drawable_h)
+    local maxy = clamp(math.max(y0, y1) + pad, 0, self.drawable_h)
     local w = math.max(1, maxx - minx)
     local h = math.max(1, maxy - miny)
+    if h < 1 then return end
     local sx, sy = self.canvas_x + minx, self.canvas_y + miny
     local okd = pcall(function()
         Screen.bb:blitFrom(self.canvas_bb, sx, sy, minx, miny, w, h)
         Screen:refreshFast(sx, sy, w, h)
     end)
     if not okd then
-        -- fall back to a widget repaint if direct framebuffer access failed
         UIManager:setDirty(self, "fast")
     end
 end
@@ -269,7 +446,7 @@ end
 
 function SketchCanvas:_inCanvas(px, py)
     return px >= self.canvas_x and px < self.canvas_x + self.canvas_w
-       and py >= self.canvas_y and py < self.canvas_y + self.canvas_h
+       and py >= self.canvas_y and py < self.canvas_y + self.drawable_h
 end
 
 function SketchCanvas:_startStroke(px, py)
@@ -348,11 +525,24 @@ function SketchCanvas:onTap(_, ges)
     local color = self.erase and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK
     stamp(self.canvas_bb, lx, ly, r, color)
     table.insert(self.strokes, { r = r, erase = self.erase, points = { { x = lx, y = ly } } })
-    -- any lingering touch-started stroke is just this dot
     self.drawing = false
     self.cur = nil
     self:refreshRegion(lx, ly, lx, ly, r)
     return true
+end
+
+-- clear the panel cleanly when first shown (no ghost of the previous screen)
+function SketchCanvas:onShow()
+    self:fullRefresh()
+    return false
+end
+
+-- ---- an InfoMessage that clears its own ghost on dismiss -------------------
+
+function SketchCanvas:msg(text, timeout)
+    local im = InfoMessage:new{ text = text, timeout = timeout }
+    im.dismiss_callback = function() self:fullRefresh() end
+    UIManager:show(im)
 end
 
 -- ---- toolbar actions -------------------------------------------------------
@@ -360,22 +550,24 @@ end
 function SketchCanvas:cyclePen()
     self.pen_idx = (self.pen_idx % #PEN) + 1
     self.erase = false
-    self:rebuildToolbar()
+    self:applyGeometry()
+    UIManager:setDirty(self, "ui")
 end
 
 function SketchCanvas:toggleErase()
     self.erase = not self.erase
-    self:rebuildToolbar()
+    self:applyGeometry()
+    UIManager:setDirty(self, "ui")
 end
 
 function SketchCanvas:undo()
     if #self.strokes == 0 then
-        UIManager:show(InfoMessage:new{ timeout = 1, text = _("Nothing to undo.") })
+        self:msg(_("Nothing to undo."), 1)
         return
     end
     table.remove(self.strokes)
     self:renderAll()
-    UIManager:setDirty(self, "ui")
+    self:fullRefresh()
 end
 
 function SketchCanvas:confirmClear()
@@ -385,27 +577,29 @@ function SketchCanvas:confirmClear()
         title = _("Clear the whole sketch?"),
         title_align = "center",
         buttons = {{
-            { text = _("Cancel"), callback = function() UIManager:close(bd) end },
+            { text = _("Cancel"), callback = function()
+                UIManager:close(bd); self:fullRefresh()
+            end },
             { text = _("Clear"), callback = function()
                 UIManager:close(bd)
                 self.strokes = {}
                 self.canvas_bb:fill(Blitbuffer.COLOR_WHITE)
-                UIManager:setDirty(self, "ui")
+                self:fullRefresh()
             end },
         }},
     }
     UIManager:show(bd)
 end
 
--- ---- save ------------------------------------------------------------------
+-- ---- export (PNG + strokes JSON), no UI ------------------------------------
 
-function SketchCanvas:save()
+-- Returns (png_path or nil, stem, json_ok).
+function SketchCanvas:_export()
     mkdir_p(SKETCH_DIR)
     mkdir_p(APP_DIR)
     local stem = self.stem or os.date("Sketch-%Y-%m-%d-%H%M%S")
     self.stem = stem
 
-    -- 1) always persist the stroke vectors (so the sketch is reopenable)
     local json_ok = false
     local okj, rapidjson = pcall(require, "rapidjson")
     if okj then
@@ -417,43 +611,112 @@ function SketchCanvas:save()
         end
     end
 
-    -- 2) export a PNG. Prefer canvas_bb:writePNG; fall back to Screen:shot.
     local png_path = SKETCH_DIR .. "/" .. stem .. ".png"
-    local png_ok, png_how = false, nil
+    local png_ok = false
     if self.canvas_bb.writePNG then
         local ok = pcall(function() self.canvas_bb:writePNG(png_path) end)
-        if ok and lfs.attributes(png_path, "mode") == "file" then
-            png_ok, png_how = true, "writePNG"
-        end
+        if ok and lfs.attributes(png_path, "mode") == "file" then png_ok = true end
     end
     if not png_ok then
-        local ok = pcall(function()
-            if Screen.shot then Screen:shot(png_path) end
-        end)
-        if ok and lfs.attributes(png_path, "mode") == "file" then
-            png_ok, png_how = true, "screenshot"
-        end
+        pcall(function() if Screen.shot then Screen:shot(png_path) end end)
+        if lfs.attributes(png_path, "mode") == "file" then png_ok = true end
     end
 
+    logger.info("sketch: export png_ok=", tostring(png_ok), "json_ok=", tostring(json_ok))
+    return (png_ok and png_path or nil), stem, json_ok
+end
+
+function SketchCanvas:save()
+    local png_path, stem, json_ok = self:_export()
+    local json_path = APP_DIR .. "/" .. stem .. ".strokes.json"
     local msg
-    if png_ok and json_ok then
-        msg = string.format(_("Saved.\nPNG: %s\nStrokes: %s"),
-                            png_path, APP_DIR .. "/" .. stem .. ".strokes.json")
+    if png_path and json_ok then
+        msg = string.format(_("Saved.\nPNG: %s\nStrokes: %s"), png_path, json_path)
     elseif json_ok then
-        msg = string.format(_("Strokes saved, but the PNG export failed.\n%s"),
-                            APP_DIR .. "/" .. stem .. ".strokes.json")
-    elseif png_ok then
+        msg = string.format(_("Strokes saved, but the PNG export failed.\n%s"), json_path)
+    elseif png_path then
         msg = string.format(_("PNG saved, but the strokes file failed.\n%s"), png_path)
     else
         msg = _("Could not save the sketch.")
     end
-    logger.info("sketch: save png_ok=", tostring(png_ok), "how=", tostring(png_how),
-                "json_ok=", tostring(json_ok))
-    UIManager:show(InfoMessage:new{ text = msg })
+    self:msg(msg)
 end
 
+-- ---- AI transcription -> Notes ---------------------------------------------
+
+function SketchCanvas:toText()
+    if #self.strokes == 0 then
+        self:msg(_("Nothing to transcribe — write something first.")); return
+    end
+    local png_path = self:_export()
+    if not png_path then
+        self:msg(_("Could not render the page for transcription.")); return
+    end
+    local ai = load_ai()
+    local wait = InfoMessage:new{ text = _("Transcribing your note with AI…") }
+    UIManager:show(wait)
+    -- let the InfoMessage paint, then do the (blocking) network call
+    UIManager:nextTick(function()
+        local text, err
+        local raw = read_file(png_path, "rb")
+        local b64 = raw and b64_bytes(raw) or nil
+        if not b64 then
+            err = _("could not read or encode the page image")
+        else
+            text, err = transcribe(ai, b64)
+        end
+        UIManager:close(wait)
+        self:fullRefresh()
+        if text and text:gsub("%s", "") ~= "" then
+            self:reviewTranscription(text)
+        else
+            self:msg(string.format(_("Transcription failed:\n%s"),
+                err or _("the AI returned no text")))
+        end
+    end)
+end
+
+function SketchCanvas:reviewTranscription(text)
+    local InputDialog = require("ui/widget/inputdialog")
+    local dlg
+    dlg = InputDialog:new{
+        title = _("Transcription — edit, then save to Notes"),
+        input = text or "",
+        input_hint = _("Transcribed text…"),
+        allow_newline = true,
+        fullscreen = true,
+        buttons = {{
+            { text = _("Discard"), id = "close", callback = function()
+                UIManager:close(dlg); self:fullRefresh()
+            end },
+            { text = _("Save to Notes"), is_enter_default = true, callback = function()
+                local t = dlg:getInputText()
+                UIManager:close(dlg)
+                self:saveNote(t)
+            end },
+        }},
+    }
+    UIManager:show(dlg)
+    if dlg.onShowKeyboard then pcall(function() dlg:onShowKeyboard() end) end
+end
+
+function SketchCanvas:saveNote(text)
+    if not text or text:gsub("%s", "") == "" then
+        self:msg(_("Empty — nothing saved to Notes.")); return
+    end
+    mkdir_p(NOTES_DIR)
+    local stem = self.stem or os.date("Sketch-%Y-%m-%d-%H%M%S")
+    local path = NOTES_DIR .. "/" .. stem .. ".md"
+    local header = string.format("# %s\n\n_Transcribed from handwritten sketch %s.png_\n\n",
+                                 stem, stem)
+    local ok = write_file(path, header .. text)
+    self:msg(ok and string.format(_("Saved to Notes:\n%s"), path)
+                 or _("Could not save the note."))
+end
+
+-- ---- close -----------------------------------------------------------------
+
 function SketchCanvas:onClose()
-    if self.canvas_bb and self.canvas_bb.free then pcall(function() self.canvas_bb:free() end) end
     UIManager:close(self)
     return true
 end
@@ -505,7 +768,7 @@ function Sketch:newSketch(strokes, stem)
     mkdir_p(SKETCH_DIR)
     mkdir_p(APP_DIR)
     local view = SketchCanvas:new{ strokes = strokes or {}, stem = stem }
-    UIManager:show(view)
+    UIManager:show(view, "full")
 end
 
 -- list saved sketches by their *.strokes.json files (newest first)
