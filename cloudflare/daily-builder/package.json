@@ -1,0 +1,18 @@
+{
+  "name": "kindle-daily-builder",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "check": "node --check src/index.js"
+  },
+  "dependencies": {
+    "@mozilla/readability": "^0.5.0",
+    "linkedom": "^0.18.5"
+  },
+  "devDependencies": {
+    "wrangler": "^3.90.0"
+  }
+}

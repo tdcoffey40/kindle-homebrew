@@ -84,6 +84,14 @@ return {
     article_proxy = "",       -- e.g. "https://kindle-feed-proxy.<you>.workers.dev"
     proxy_token   = "",       -- matches the Worker's PROXY_TOKEN secret, if set
 
+    -- RECOMMENDED: the nightly "daily-builder" Worker. When set, "Get today's
+    -- issue" downloads a ready-made, AI-curated edition in one fast request
+    -- (no on-device feed crunching or AI needed). See cloudflare/daily-builder.
+    builder = {
+        url   = "",           -- e.g. "https://kindle-daily-builder.<you>.workers.dev"
+        token = "",           -- matches the Worker's ISSUE_TOKEN secret
+    },
+
     -- AI "columns": short generated pieces. Each gets the day's headlines as input.
     columns = {
         { title = "Editor's Brief", prompt = "You are the editor of a personal morning paper. "
@@ -454,6 +462,66 @@ function TheDaily:buildIssue(cfg)
     return path, nil, total
 end
 
+-- Download a ready-made issue from the nightly daily-builder Worker. Returns
+-- (path) on success or (nil, reason). No UI.
+function TheDaily:fetchBuilt(cfg)
+    local b = cfg.builder
+    if not b or not b.url or b.url == "" then return nil, "no builder configured" end
+    local base = b.url:gsub("/+$", "")
+    local url = base .. "/issue"
+    if b.token and b.token ~= "" then url = url .. "?token=" .. url_escape(b.token) end
+    local resp, code = http_do{ url = url }
+    if not resp then return nil, "download failed (" .. tostring(code) .. ")" end
+    if type(code) == "number" and code ~= 200 then
+        return nil, "builder returned HTTP " .. tostring(code)
+    end
+    if not resp:match("<html") then return nil, "unexpected response from builder" end
+    mkdir_p(OUT_DIR)
+    local path = string.format("%s/%s - %s.html", OUT_DIR, cfg.title or "The Daily", os.date("%Y-%m-%d"))
+    if not write_file(path, resp) then return nil, "could not save issue file" end
+    return path
+end
+
+-- Preferred path: grab the pre-built curated issue; fall back to building on
+-- the device if the builder isn't configured or can't be reached.
+function TheDaily:getToday()
+    NetworkMgr:runWhenOnline(function()
+        local Trapper = require("ui/trapper")
+        Trapper:wrap(function()
+            local cfg, created = self:loadConfig()
+            if created then
+                UIManager:show(InfoMessage:new{ timeout = 3, text = string.format(
+                    _("Created a starter config:\n%s\nEdit over USB to add your builder + feeds."), CONFIG) })
+            end
+            if not cfg then
+                Trapper:reset()
+                UIManager:show(InfoMessage:new{ text = string.format(_("Could not read config:\n%s"), CONFIG) })
+                return
+            end
+            Trapper:info(_("Fetching today's issue…"))
+            local path, err = self:fetchBuilt(cfg)
+            if not path then
+                -- fall back to an on-device build within the same wrap
+                Trapper:info(string.format(_("Builder unavailable (%s). Building on the device…"), err or "?"))
+                local p2, berr, n = self:buildIssue(cfg)
+                Trapper:reset()
+                if not p2 then
+                    UIManager:show(InfoMessage:new{ text = string.format(_("The Daily failed: %s"), berr or err or "?") })
+                    return
+                end
+                self.latest = p2
+                require("apps/reader/readerui"):showReader(p2)
+                logger.info("The Daily: on-device build ->", p2, n)
+                return
+            end
+            Trapper:reset()
+            self.latest = path
+            require("apps/reader/readerui"):showReader(path)
+            logger.info("The Daily: fetched built issue ->", path)
+        end)
+    end)
+end
+
 function TheDaily:generate()
     NetworkMgr:runWhenOnline(function()
         local Trapper = require("ui/trapper")
@@ -519,7 +587,8 @@ function TheDaily:addToMainMenu(menu_items)
         text = _("The Daily"),
         sorting_hint = "tools",
         sub_item_table = {
-            { text=_("Generate today's issue"), callback=function() self:generate() end },
+            { text=_("Get today's issue"),      callback=function() self:getToday() end },
+            { text=_("Build on device (no builder)"), callback=function() self:generate() end },
             { text=_("Open latest issue"),      callback=function() self:openLatest() end },
             { text=_("Where is my config?"), keep_menu_open=true, callback=function()
                 UIManager:show(InfoMessage:new{ text=string.format(
@@ -528,6 +597,15 @@ function TheDaily:addToMainMenu(menu_items)
     }
 end
 
-function TheDaily:onGenerateTheDaily() self:generate(); return true end
+function TheDaily:onGenerateTheDaily()
+    -- The Desk tile prefers the fast, curated builder when it's configured.
+    local cfg = self:loadConfig()
+    if cfg and cfg.builder and cfg.builder.url and cfg.builder.url ~= "" then
+        self:getToday()
+    else
+        self:generate()
+    end
+    return true
+end
 
 return TheDaily

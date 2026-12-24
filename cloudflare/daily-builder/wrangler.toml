@@ -1,0 +1,38 @@
+name = "kindle-daily-builder"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Nightly build. Cron is in UTC. 10:00 UTC ≈ 4am US Central (CST) / 5am (CDT),
+# so a fresh issue is waiting before morning. Adjust to taste.
+[triggers]
+crons = ["0 10 * * *"]
+
+# KV that stores the built issues (issue:latest, issue:latest.json, issue:<date>).
+# Create once, then paste the id:
+#   wrangler kv namespace create ISSUES
+[[kv_namespaces]]
+binding = "ISSUES"
+id = "PASTE_ISSUES_KV_ID_HERE"
+
+# Secrets (set with wrangler, never commit):
+#   wrangler secret put ANTHROPIC_API_KEY   # your real sk-ant-... key (stays here)
+#   wrangler secret put ISSUE_TOKEN          # shared token the Kindle sends as ?token=
+#   wrangler secret put KTN_FEED_URL         # your kill-the-newsletter Atom URL
+#                                            #   (secret-equivalent: anyone with it reads your 1440)
+#
+# On the device, The Daily's config:
+#   builder = { url = "https://kindle-daily-builder.<you>.workers.dev", token = "<ISSUE_TOKEN>" }
+
+# Optional overrides (plain vars; safe to commit if you want them in git):
+[vars]
+TITLE = "The Morning Edition"
+MODEL = "claude-haiku-5-5"
+MAX_PER_FEED = "4"
+FRONT_SIZE = "10"
+TZ_OFFSET_MIN = "-360"   # minutes from UTC for the dateline (US Central standard = -360)
+# LOCATIONS_JSON = '[{"name":"Springdale, AR","lat":36.1867,"lon":-94.1288}]'
+# SECTIONS_JSON  = '[{"name":"Top Stories","feeds":[{"name":"NPR Top","url":"https://feeds.npr.org/1001/rss.xml"}]}]'
+
+[observability]
+enabled = true
