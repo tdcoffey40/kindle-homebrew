@@ -102,6 +102,37 @@ export default {
       }
     }
 
+    if (request.method === "GET" && path === "/ai-check") {
+      const cfg = loadConfig(env);
+      if (!cfg.apiKey) return json({ keyPresent: false });
+      try {
+        const r = await fetch(ANTHROPIC_URL, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-api-key": cfg.apiKey,
+            "anthropic-version": ANTHROPIC_VERSION,
+          },
+          body: JSON.stringify({
+            model: cfg.model, max_tokens: 100,
+            system: "Respond with JSON only. No markdown.",
+            messages: [{ role: "user", content: 'Return exactly {"ok":true}' }],
+          }),
+        });
+        const t = await r.text();
+        let stop = null, textOut = null;
+        try { const j = JSON.parse(t); stop = j.stop_reason; textOut = j.content && j.content[0] && j.content[0].text; } catch {}
+        return json({
+          keyPresent: true, keyLen: cfg.apiKey.length, model: cfg.model,
+          status: r.status, ok: r.ok, stop_reason: stop,
+          textHead: textOut ? textOut.slice(0, 200) : null,
+          rawHead: t.slice(0, 300),
+        });
+      } catch (e) {
+        return json({ keyPresent: true, keyLen: cfg.apiKey.length, error: String(e && e.message || e) });
+      }
+    }
+
     if (request.method === "GET" && path === "/issue") {
       const html = await env.ISSUES.get("issue:latest");
       if (!html) return htmlResponse(placeholderHtml(env), 200);
@@ -309,7 +340,9 @@ async function curate(cfg, articles) {
 async function aiJson(cfg, system, user, maxTokens) {
   const text = await aiText(cfg, system, user, maxTokens || 1500);
   if (!text) return null;
-  return parseLooseJson(text);
+  const obj = parseLooseJson(text);
+  if (!obj) throw new Error(`unparseable AI JSON: ${text.slice(0, 160)}`);
+  return obj;
 }
 
 async function aiText(cfg, system, user, maxTokens) {
@@ -329,9 +362,9 @@ async function aiText(cfg, system, user, maxTokens) {
   });
   const t = await r.text();
   if (!r.ok) throw new Error(`anthropic ${r.status}: ${t.slice(0, 180)}`);
-  let j; try { j = JSON.parse(t); } catch { return null; }
+  let j; try { j = JSON.parse(t); } catch { throw new Error(`anthropic non-JSON body: ${t.slice(0, 160)}`); }
   if (j && j.content && j.content[0] && j.content[0].text) return j.content[0].text;
-  return null;
+  throw new Error(`anthropic no text block (stop=${j && j.stop_reason}): ${JSON.stringify(j).slice(0, 160)}`);
 }
 
 // Claude sometimes wraps JSON in prose/fences; recover the object.
