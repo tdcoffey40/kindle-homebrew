@@ -30,6 +30,8 @@ local HorizontalGroup = require("ui/widget/horizontalgroup")
 local VerticalSpan    = require("ui/widget/verticalspan")
 local HorizontalSpan  = require("ui/widget/horizontalspan")
 local TextBoxWidget   = require("ui/widget/textboxwidget")
+local TextWidget      = require("ui/widget/textwidget")
+local OverlapGroup    = require("ui/widget/overlapgroup")
 local Button          = require("ui/widget/button")
 local Geom            = require("ui/geometry")
 local Font            = require("ui/font")
@@ -360,21 +362,44 @@ function Calendar:makeButton(label, w, enabled, cb)
 end
 
 function Calendar:makeDayCell(y, m, day, count, is_today, w, h)
-    local label = ""
-    if day > 0 then
-        label = tostring(day)
-        if count and count > 0 then
-            label = label .. (count == 1 and "  •" or ("  •" .. count))
-        end
+    -- Empty leading/trailing cell: a blank bordered box keeps the grid aligned.
+    if day <= 0 then
+        return Button:new{
+            text = "", width = w, height = h,
+            bordersize = Size.border.default, radius = 0, margin = 0, padding = 0,
+            enabled = false,
+        }
     end
-    return Button:new{
-        text = label, width = w, height = h, align = "center",
+
+    local pad = Screen:scaleBySize(5)
+
+    -- Full-cell tappable background (border only; today gets a thick border).
+    local bg = Button:new{
+        text = "", width = w, height = h, align = "center",
         bordersize = is_today and Screen:scaleBySize(3) or Size.border.default,
         radius = 0, margin = 0, padding = 0,
-        text_font_face = "cfont", text_font_size = 18, text_font_bold = is_today,
-        enabled = day > 0,
-        callback = (day > 0) and function() self:showDay(y, m, day) end or nil,
+        callback = function() self:showDay(y, m, day) end,
     }
+
+    -- Date number pinned to the TOP-LEFT corner.
+    local num = TextWidget:new{
+        text = tostring(day),
+        face = Font:getFace("cfont", is_today and 21 or 18),
+        bold = is_today,
+    }
+    num.overlap_offset = { pad, pad }
+
+    local children = { dimen = Geom:new{ w = w, h = h }, bg, num }
+
+    -- Event indicator pinned to the BOTTOM-LEFT: up to 3 dots, else "•N".
+    if count and count > 0 then
+        local marker = (count <= 3) and string.rep("•", count) or ("•" .. count)
+        local dots = TextWidget:new{ text = marker, face = Font:getFace("cfont", 16) }
+        dots.overlap_offset = { pad, h - Screen:scaleBySize(23) }
+        table.insert(children, dots)
+    end
+
+    return OverlapGroup:new(children)
 end
 
 function Calendar:showMonth(y, m)
