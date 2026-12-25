@@ -267,7 +267,10 @@ end
 
 -- fire a cross-plugin event; if nothing handles it, explain which app is missing
 function TheDesk:fire(event_name, missing_msg)
-    self:closeDesk()
+    -- Keep The Desk open UNDERNEATH the launched app (it is full-screen, so the
+    -- app covers it). However the app exits — success, failure, offline, cancel,
+    -- or mid-async — closing it reveals The Desk again instead of the KOReader
+    -- file browser. No per-app exit patching needed.
     if not self.ui:handleEvent(Event:new(event_name)) then
         UIManager:show(InfoMessage:new{ text = missing_msg })
     end
@@ -475,6 +478,17 @@ function TheDesk:addToMainMenu(menu_items)
     }
 end
 
-function TheDesk:onShowTheDesk() self:openDesk(); return true end
+function TheDesk:onShowTheDesk()
+    -- If a Desk is already up (kept underneath the app), it's revealed when the
+    -- app closes — just force a clean full refresh rather than rebuilding, to
+    -- avoid a double repaint. Otherwise open one (e.g. launched from the Tools
+    -- menu with no Desk underneath).
+    if self.desk then
+        UIManager:setDirty(self.desk, "full")
+    else
+        self:openDesk()
+    end
+    return true
+end
 
 return TheDesk
