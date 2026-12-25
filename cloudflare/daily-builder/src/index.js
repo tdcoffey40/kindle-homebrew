@@ -275,13 +275,38 @@ async function buildIssue(cfg, env) {
   const sections = groupBySection(cfg, curatable, ktnArticles);
   const frontSet = new Set(front.map((x) => x.a.id));
   const html = renderHtml(cfg, { date, weather, brief, front, sections, frontSet, total: curatable.length });
+  const frontBlurb = new Map(front.map((x) => [x.a.id, x.blurb || ""]));
   const data = {
     title: cfg.title, date, count: curatable.length,
     brief, weather,
     front: front.map((x) => ({ id: x.a.id, title: x.a.title, source: x.a.source, section: x.a.section, blurb: x.blurb })),
-    sections: sections.map((s) => ({ name: s.name, articles: s.articles.map((a) => ({ id: a.id, title: a.title, source: a.source })) })),
+    // Each section article now carries its plain-text body (and the blurb, if it
+    // was a front pick) so the device's navigable UI can render stories from the
+    // JSON alone. The front list above references these by id.
+    sections: sections.map((s) => ({
+      name: s.name,
+      articles: s.articles.map((a) => ({
+        id: a.id, title: a.title, source: a.source, link: a.link || "",
+        blurb: frontBlurb.get(a.id) || "",
+        text: htmlToText(a.fullHtml || a.summaryHtml || ""),
+      })),
+    })),
   };
   return { html, data, warnings };
+}
+
+// Strip HTML to readable plain text (paragraph breaks preserved) for the
+// device's JSON-driven reader.
+function htmlToText(h) {
+  if (!h) return "";
+  let s = String(h);
+  s = s.replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ");
+  s = s.replace(/<\/(p|div|h[1-6]|li|tr|blockquote)>/gi, "\n\n");
+  s = s.replace(/<br\s*\/?>/gi, "\n");
+  s = s.replace(/<[^>]+>/g, "");
+  s = decodeEntities(s);
+  s = s.replace(/[ \t]+/g, " ").replace(/\n[ \t]+/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  return s;
 }
 
 // ---- 1440 ingest ------------------------------------------------------------

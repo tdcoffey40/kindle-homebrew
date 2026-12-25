@@ -13,6 +13,10 @@ local InfoMessage     = require("ui/widget/infomessage")
 local UIManager       = require("ui/uimanager")
 local NetworkMgr      = require("ui/network/manager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local Menu            = require("ui/widget/menu")
+local TextViewer      = require("ui/widget/textviewer")
+local Event           = require("ui/event")
+local Screen          = require("device").screen
 local lfs             = require("libs/libkoreader-lfs")
 local logger          = require("logger")
 local _               = require("gettext")
@@ -505,25 +509,35 @@ function TheDaily:getToday()
                 return
             end
             Trapper:info(_("Fetching today's issue…"))
-            local path, err = self:fetchBuilt(cfg)
-            if not path then
-                -- fall back to an on-device build within the same wrap
-                Trapper:info(string.format(_("Builder unavailable (%s). Building on the device…"), err or "?"))
-                local p2, berr, n = self:buildIssue(cfg)
+            -- Preferred: structured JSON -> navigable newspaper UI.
+            local issue, jerr = self:fetchBuiltJson(cfg)
+            if issue then
                 Trapper:reset()
-                if not p2 then
-                    UIManager:show(InfoMessage:new{ text = string.format(_("The Daily failed: %s"), berr or err or "?") })
-                    return
-                end
-                self.latest = p2
-                require("apps/reader/readerui"):showReader(p2)
-                logger.info("The Daily: on-device build ->", p2, n)
+                self:_openIssue(issue)
+                logger.info("The Daily: opened navigable issue")
                 return
             end
+            logger.info("The Daily: JSON path unavailable (", tostring(jerr), "); trying HTML")
+            -- Fallback 1: the pre-built HTML document.
+            local path, err = self:fetchBuilt(cfg)
+            if path then
+                Trapper:reset()
+                self.latest = path
+                require("apps/reader/readerui"):showReader(path)
+                logger.info("The Daily: opened built HTML issue ->", path)
+                return
+            end
+            -- Fallback 2: build on the device.
+            Trapper:info(string.format(_("Builder unavailable (%s). Building on the device…"), err or jerr or "?"))
+            local p2, berr, n = self:buildIssue(cfg)
             Trapper:reset()
-            self.latest = path
-            require("apps/reader/readerui"):showReader(path)
-            logger.info("The Daily: fetched built issue ->", path)
+            if not p2 then
+                UIManager:show(InfoMessage:new{ text = string.format(_("The Daily failed: %s"), berr or err or jerr or "?") })
+                return
+            end
+            self.latest = p2
+            require("apps/reader/readerui"):showReader(p2)
+            logger.info("The Daily: on-device build ->", p2, n)
         end)
     end)
 end
@@ -574,6 +588,231 @@ function TheDaily:openLatest()
         UIManager:show(InfoMessage:new{ text = _("No issue yet — generate one first.") }); return
     end
     require("apps/reader/readerui"):showReader(path)
+end
+
+-- ---------- navigable reader (Hub + Contents) -------------------------------
+-- Drives a clickable-newspaper UI from the builder's /issue.json: a front page
+-- (Editor's Brief), a Contents index (Top Stories + sections), section story
+-- lists, and story pages. A persistent frame is on every screen — the house
+-- icon / a Desk button returns to The Desk, the title-bar ✕ goes Back, and a
+-- Contents entry jumps to the index from anywhere. Story pages add Prev/Next.
+
+-- Download the structured issue (not the HTML). Returns (table) or (nil, reason).
+function TheDaily:fetchBuiltJson(cfg)
+    local b = cfg.builder
+    if not b or not b.url or b.url == "" then return nil, "no builder configured" end
+    local ok, rapidjson = pcall(require, "rapidjson")
+    if not ok or not rapidjson then return nil, "rapidjson unavailable" end
+    local base = b.url:gsub("/+$", "")
+    local url = base .. "/issue.json"
+    if b.token and b.token ~= "" then url = url .. "?token=" .. url_escape(b.token) end
+    local resp, code = http_do{ url = url }
+    if not resp then return nil, "download failed (" .. tostring(code) .. ")" end
+    if type(code) == "number" and code ~= 200 then return nil, "builder HTTP " .. tostring(code) end
+    local pok, j = pcall(rapidjson.decode, resp)
+    if not pok or type(j) ~= "table" then return nil, "bad JSON from builder" end
+    if not j.sections and not j.front then return nil, "unexpected JSON shape" end
+    return j
+end
+
+-- --- navigation primitives: keep exactly one of our windows shown ---
+function TheDaily:_navShow(widget)
+    local old = self._cur
+    self._cur = widget
+    UIManager:show(widget)
+    if old and old ~= widget then pcall(function() UIManager:close(old) end) end
+end
+
+function TheDaily:_toDesk()
+    local old = self._cur
+    self._cur = nil
+    if old then pcall(function() UIManager:close(old) end) end
+    UIManager:broadcastEvent(Event:new("ShowTheDesk"))
+end
+
+-- Build the id -> section-article map (articles carry their plain-text body).
+function TheDaily:_openIssue(issue)
+    self._byId = {}
+    local secs = issue.sections or {}
+    for _s = 1, #secs do
+        local arts = secs[_s].articles or {}
+        for _a = 1, #arts do
+            local art = arts[_a]
+            if art and art.id ~= nil then self._byId[art.id] = art end
+        end
+    end
+    self._cur = nil
+    self:_showFront(issue)
+end
+
+-- Top Stories list spec (front picks, bodies resolved by id).
+function TheDaily:_topSpec(issue)
+    local arts = {}
+    local front = issue.front or {}
+    for _i = 1, #front do
+        local f = front[_i]
+        local ref = self._byId and self._byId[f.id]
+        arts[#arts + 1] = {
+            id = f.id, title = f.title, source = f.source,
+            blurb = f.blurb, text = ref and ref.text or nil,
+        }
+    end
+    return { title = _("Top Stories"), articles = arts }
+end
+
+-- Front page: masthead + date + weather + Editor's Brief.
+function TheDaily:_showFront(issue)
+    local parts = {}
+    if issue.date and issue.date ~= "" then parts[#parts + 1] = issue.date end
+    local w = issue.weather
+    if type(w) == "table" then
+        for _i = 1, #w do
+            local line = w[_i]
+            if type(line) == "table" then line = line.line or line.text or line.name end
+            if line and line ~= "" then parts[#parts + 1] = tostring(line) end
+        end
+    end
+    parts[#parts + 1] = ""
+    parts[#parts + 1] = _("EDITOR'S BRIEF")
+    parts[#parts + 1] = ""
+    parts[#parts + 1] = (issue.brief and issue.brief ~= "") and issue.brief or _("(no brief today)")
+    local tv
+    tv = TextViewer:new{
+        title = issue.title or _("The Daily"),
+        text = table.concat(parts, "\n"),
+        add_default_buttons = false,
+        buttons_table = {
+            {
+                { text = _("Top Stories"), callback = function()
+                    self:_showList(issue, self:_topSpec(issue), function() self:_showFront(issue) end)
+                end },
+                { text = _("Sections"), callback = function()
+                    self:_showContents(issue, function() self:_showFront(issue) end)
+                end },
+            },
+            {
+                { text = _("⌂ The Desk"), callback = function() self:_toDesk() end },
+            },
+        },
+    }
+    tv.close_callback = function() self:_toDesk() end -- root: ✕ exits to The Desk
+    self:_navShow(tv)
+end
+
+-- Contents index: Top Stories + every section.
+function TheDaily:_showContents(issue, backfn)
+    local items = {}
+    items[#items + 1] = {
+        text = "★ " .. _("Top Stories") .. "  (" .. tostring(#(issue.front or {})) .. ")",
+        callback = function()
+            self:_showList(issue, self:_topSpec(issue),
+                function() self:_showContents(issue, backfn) end)
+        end,
+    }
+    local secs = issue.sections or {}
+    for _i = 1, #secs do
+        local s = secs[_i]
+        local spec = { title = s.name, articles = s.articles or {} }
+        items[#items + 1] = {
+            text = (s.name or "?") .. "  (" .. tostring(#(s.articles or {})) .. ")",
+            callback = function()
+                self:_showList(issue, spec, function() self:_showContents(issue, backfn) end)
+            end,
+        }
+    end
+    local menu
+    menu = Menu:new{
+        title = _("Contents"),
+        item_table = items,
+        covers_fullscreen = true, is_borderless = true, is_popout = false,
+        width = Screen:getWidth(), height = Screen:getHeight(),
+        title_bar_left_icon = "home",
+        onLeftButtonTap = function() self:_toDesk() end,
+    }
+    menu.onClose = function()
+        if backfn then backfn() else self:_toDesk() end
+        return true
+    end
+    self:_navShow(menu)
+end
+
+-- A story list (Top Stories or a section): tappable headlines.
+function TheDaily:_showList(issue, spec, backfn)
+    local arts = spec.articles or {}
+    local items = {}
+    items[#items + 1] = {
+        text = "☰ " .. _("Contents"),
+        callback = function()
+            self:_showContents(issue, function() self:_showList(issue, spec, backfn) end)
+        end,
+    }
+    for _i = 1, #arts do
+        local a = arts[_i]
+        local label = to_text(a.title or "")
+        if a.source and a.source ~= "" then label = label .. "  — " .. a.source end
+        local idx = _i
+        items[#items + 1] = {
+            text = label,
+            callback = function()
+                self:_showStory(issue, spec, idx, function() self:_showList(issue, spec, backfn) end)
+            end,
+        }
+    end
+    local menu
+    menu = Menu:new{
+        title = spec.title or _("Stories"),
+        item_table = items,
+        covers_fullscreen = true, is_borderless = true, is_popout = false,
+        width = Screen:getWidth(), height = Screen:getHeight(),
+        title_bar_left_icon = "home",
+        onLeftButtonTap = function() self:_toDesk() end,
+    }
+    menu.onClose = function()
+        if backfn then backfn() else self:_showContents(issue, function() self:_showList(issue, spec, backfn) end) end
+        return true
+    end
+    self:_navShow(menu)
+end
+
+-- A single story: blurb (if any) + body + source, with Prev/Next through the list.
+function TheDaily:_showStory(issue, spec, idx, backfn)
+    local arts = spec.articles or {}
+    local a = arts[idx] or {}
+    local body = a.text
+    if (not body or body == "") and a.id ~= nil and self._byId then
+        local ref = self._byId[a.id]
+        if ref then body = ref.text end
+    end
+    body = (body and body ~= "") and body or _("(no text for this story)")
+    local header = (a.blurb and a.blurb ~= "") and (a.blurb .. "\n\n") or ""
+    local src = (a.source and a.source ~= "") and ("\n\n— " .. a.source) or ""
+
+    local nav = {}
+    if idx > 1 then
+        nav[#nav + 1] = { text = "‹ " .. _("Prev"), callback = function()
+            self:_showStory(issue, spec, idx - 1, backfn) end }
+    end
+    if idx < #arts then
+        nav[#nav + 1] = { text = _("Next") .. " ›", callback = function()
+            self:_showStory(issue, spec, idx + 1, backfn) end }
+    end
+    local buttons = {}
+    if #nav > 0 then buttons[#buttons + 1] = nav end
+    buttons[#buttons + 1] = {
+        { text = "☰ " .. _("Contents"), callback = function()
+            self:_showContents(issue, function() self:_showStory(issue, spec, idx, backfn) end) end },
+        { text = "⌂ " .. _("Desk"), callback = function() self:_toDesk() end },
+    }
+
+    local tv
+    tv = TextViewer:new{
+        title = to_text(a.title or spec.title or _("Story")),
+        text = header .. body .. src,
+        add_default_buttons = false,
+        buttons_table = buttons,
+    }
+    tv.close_callback = function() if backfn then backfn() end end -- ✕ = Back
+    self:_navShow(tv)
 end
 
 -- ---------- wiring -----------------------------------------------------------
