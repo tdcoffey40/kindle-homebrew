@@ -320,6 +320,20 @@ local WMO = {
     [85]="Snow showers", [86]="Snow showers", [95]="Thunderstorm", [96]="Thunderstorm", [99]="Thunderstorm",
 }
 
+-- Weather-code -> a monochrome BMP glyph that KOReader's bundled fonts render
+-- reliably (color emoji do not). If a condition ever needs a glyph the fonts
+-- lack, ship a small bitmap icon set in the plugin instead of adding risky code
+-- points here.
+local WMO_ICON = {
+    [0]="☀", [1]="☀", [2]="☁", [3]="☁",
+    [45]="☁", [48]="☁",
+    [51]="☂", [53]="☂", [55]="☂", [56]="☂", [57]="☂",
+    [61]="☂", [63]="☂", [65]="☂", [66]="☂", [67]="☂",
+    [80]="☂", [81]="☂", [82]="☂",
+    [71]="❄", [73]="❄", [75]="❄", [77]="❄", [85]="❄", [86]="❄",
+    [95]="⚡", [96]="⚡", [99]="⚡",
+}
+
 -- get an article body: via the Cloudflare proxy if configured, else fetch direct
 local function fetch_article(cfg, link)
     if cfg.article_proxy and cfg.article_proxy ~= "" then
@@ -380,21 +394,54 @@ function TheDaily:weatherHtml(cfg)
         .. table.concat(lines, "<br/>") .. "</div>\n"
 end
 
--- Plain-text weather lines (for the navigable front page), e.g.
--- "Springdale, AR — now 54°F, Overcast. Today 58°/41°F." Computed on-device from
--- cfg.locations so the front page shows weather regardless of the builder.
-local function weather_text_lines(cfg)
+-- Pick one location for the front-page forecast: prefer a Springdale entry, else
+-- the first configured location.
+local function pick_location(cfg)
     local locs = cfg.locations
-    if not locs then locs = cfg.location and { cfg.location } or {} end
-    local out = {}
-    for _wi, loc in ipairs(locs) do
-        local line = weather_line(loc)
-        if line then
-            line = to_text(line) -- weather_line returns HTML; strip to plain text
-            if line ~= "" then out[#out + 1] = line end
-        end
+    if not locs then return cfg.location end
+    for _li = 1, #locs do
+        local loc = locs[_li]
+        if loc and loc.name and loc.name:lower():find("springdale") then return loc end
     end
-    return out
+    return locs[1]
+end
+
+-- A short, visual forecast block for the navigable front page, computed on-device
+-- from cfg.locations (Open-Meteo), e.g.:
+--   {"☀  Clear", "High 58° · Low 41°   (now 54°)", "Springdale, AR"}
+local function weather_forecast(cfg)
+    local loc = pick_location(cfg)
+    if not loc or not loc.lat or not loc.lon then return {} end
+    local ok, rapidjson = pcall(require, "rapidjson"); if not ok then return {} end
+    local url = string.format(
+        "https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
+        .. "&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min,weather_code"
+        .. "&temperature_unit=fahrenheit&timezone=auto", tostring(loc.lat), tostring(loc.lon))
+    local resp = http_do{ url = url }
+    if not resp then return {} end
+    local pok, w = pcall(rapidjson.decode, resp)
+    if not pok or type(w) ~= "table" then return {} end
+    local cur = w.current or {}
+    local code = cur.weather_code
+    if code == nil and w.daily and w.daily.weather_code then code = w.daily.weather_code[1] end
+    local icon = WMO_ICON[code] or ""
+    local desc = WMO[code] or ""
+    local hi, lo
+    if w.daily and w.daily.temperature_2m_max then
+        hi = math.floor((w.daily.temperature_2m_max[1] or 0) + 0.5)
+        lo = math.floor((w.daily.temperature_2m_min[1] or 0) + 0.5)
+    end
+    local now = cur.temperature_2m and math.floor(cur.temperature_2m + 0.5) or nil
+
+    local lines = {}
+    lines[#lines + 1] = (icon ~= "") and (icon .. "  " .. desc) or desc
+    local hilo = (hi and lo) and string.format("High %d° · Low %d°", hi, lo) or ""
+    if now then
+        hilo = (hilo ~= "") and (hilo .. "   (now " .. now .. "°)") or ("now " .. now .. "°")
+    end
+    if hilo ~= "" then lines[#lines + 1] = hilo end
+    lines[#lines + 1] = (loc.name and loc.name ~= "") and loc.name or "Weather"
+    return lines
 end
 
 function TheDaily:buildIssue(cfg)
@@ -530,7 +577,7 @@ function TheDaily:getToday()
             local issue, jerr = self:fetchBuiltJson(cfg)
             if issue then
                 Trapper:info(_("Checking weather…"))
-                issue._weather_lines = weather_text_lines(cfg) -- computed on-device from cfg.locations
+                issue._weather_lines = weather_forecast(cfg) -- computed on-device from cfg.locations
                 Trapper:reset()
                 self:_openIssue(issue)
                 logger.info("The Daily: opened navigable issue")
@@ -652,12 +699,6 @@ function TheDaily:_toDesk()
     UIManager:broadcastEvent(Event:new("ShowTheDesk"))
 end
 
--- Quit KOReader entirely (drops to the stock Kindle screen). Routed through the
--- "Exit" event so the homebrew exit-guard patch's "Leave / Stay" confirm applies.
-function TheDaily:_quitKOReader()
-    UIManager:broadcastEvent(Event:new("Exit"))
-end
-
 -- Build the id -> section-article map (articles carry their plain-text body).
 function TheDaily:_openIssue(issue)
     self._byId = {}
@@ -692,22 +733,14 @@ end
 function TheDaily:_showFront(issue)
     local parts = {}
     if issue.date and issue.date ~= "" then parts[#parts + 1] = issue.date end
-    -- Weather: prefer the lines computed on-device from cfg.locations, falling
-    -- back to anything the builder embedded in the issue.
-    local wlines = issue._weather_lines
-    if type(wlines) ~= "table" or #wlines == 0 then
-        wlines = {}
-        local w = issue.weather
-        if type(w) == "table" then
-            for _i = 1, #w do
-                local line = w[_i]
-                if type(line) == "table" then line = line.line or line.text or line.name end
-                if line and line ~= "" then wlines[#wlines + 1] = tostring(line) end
-            end
-        end
-    end
-    for _i = 1, #wlines do parts[#parts + 1] = wlines[_i] end
     parts[#parts + 1] = ""
+    -- Brief forecast block (computed on-device from cfg.locations).
+    local wlines = issue._weather_lines
+    if type(wlines) == "table" and #wlines > 0 then
+        parts[#parts + 1] = _("TODAY'S FORECAST")
+        for _i = 1, #wlines do parts[#parts + 1] = wlines[_i] end
+        parts[#parts + 1] = ""
+    end
     parts[#parts + 1] = _("EDITOR'S BRIEF")
     parts[#parts + 1] = ""
     parts[#parts + 1] = (issue.brief and issue.brief ~= "") and issue.brief or _("(no brief today)")
@@ -727,12 +760,11 @@ function TheDaily:_showFront(issue)
                 end },
             },
             {
-                { text = _("⌂ The Desk"), callback = function() self:_toDesk() end },
-                { text = _("✕ Quit KOReader"), callback = function() self:_quitKOReader() end },
+                { text = _("⌂ Close to The Desk"), callback = function() self:_toDesk() end },
             },
         },
     }
-    tv.onClose = function() self:_quitKOReader(); return true end -- title-bar ✕ quits KOReader
+    tv.close_callback = function() self:_toDesk() end -- root: ✕ returns to The Desk
     self:_navShow(tv)
 end
 
@@ -777,6 +809,24 @@ end
 function TheDaily:_showList(issue, spec, backfn)
     local arts = spec.articles or {}
     local items = {}
+    -- Section summary as a wrapped block at the top; tap to read it in full.
+    if spec.summary and spec.summary ~= "" then
+        local sum = spec.summary
+        items[#items + 1] = {
+            text = sum,
+            callback = function()
+                local tv
+                tv = TextViewer:new{
+                    title = (spec.title or _("Section")) .. " — " .. _("summary"),
+                    text = sum,
+                    add_default_buttons = false,
+                    buttons_table = {{ { text = _("Close"), callback = function() UIManager:close(tv) end } }},
+                }
+                UIManager:show(tv)
+                UIManager:setDirty(tv, "full")
+            end,
+        }
+    end
     items[#items + 1] = {
         text = "☰ " .. _("Contents"),
         callback = function()
@@ -798,9 +848,8 @@ function TheDaily:_showList(issue, spec, backfn)
     local menu
     menu = Menu:new{
         title = spec.title or _("Stories"),
-        subtitle = (spec.summary and spec.summary ~= "") and spec.summary or nil,
-        subtitle_multilines = true, -- let the section standfirst wrap (best-effort)
         item_table = items,
+        items_max_lines = 3, -- wrap long rows: the section summary + full headlines
         covers_fullscreen = true, is_borderless = true, is_popout = false,
         width = Screen:getWidth(), height = Screen:getHeight(),
         title_bar_left_icon = "home",

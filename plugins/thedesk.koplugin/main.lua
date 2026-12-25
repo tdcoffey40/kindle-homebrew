@@ -314,7 +314,12 @@ function TheDesk:tileDefs()
             local s = self:settings(); s:toggle("at_startup"); s:flush()
             self:closeDesk(); self:openDesk()  -- reopen so the label reflects the new state
         end },
-        { title = _("Close"), action = function() self:closeDesk() end },
+        { title = _("Close"), action = function()
+            -- Closing the home screen leaves KOReader for the stock Kindle screen.
+            -- Routed through the Exit event so the exit-guard's Leave/Stay confirm
+            -- still applies (The Desk stays put if you choose Stay).
+            UIManager:broadcastEvent(Event:new("Exit"))
+        end },
     }
 end
 
