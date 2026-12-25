@@ -276,15 +276,21 @@ async function buildIssue(cfg, env) {
   const frontSet = new Set(front.map((x) => x.a.id));
   const html = renderHtml(cfg, { date, weather, brief, front, sections, frontSet, total: curatable.length });
   const frontBlurb = new Map(front.map((x) => [x.a.id, x.blurb || ""]));
+  // A one-sentence standfirst per section, shown at the top of the section on
+  // the device. Best-effort: a failure here must not sink the whole issue.
+  let sectionSummaries = {};
+  try { sectionSummaries = await summarizeSections(cfg, sections); }
+  catch (e) { warnings.push(`section summaries: ${e.message}`); }
   const data = {
     title: cfg.title, date, count: curatable.length,
     brief, weather,
     front: front.map((x) => ({ id: x.a.id, title: x.a.title, source: x.a.source, section: x.a.section, blurb: x.blurb })),
-    // Each section article now carries its plain-text body (and the blurb, if it
-    // was a front pick) so the device's navigable UI can render stories from the
-    // JSON alone. The front list above references these by id.
-    sections: sections.map((s) => ({
+    // Each section carries a one-sentence summary plus its articles' plain-text
+    // bodies (and the blurb, if a front pick) so the device's navigable UI can
+    // render stories from the JSON alone. The front list references these by id.
+    sections: sections.map((s, i) => ({
       name: s.name,
+      summary: sectionSummaries[i] || "",
       articles: s.articles.map((a) => ({
         id: a.id, title: a.title, source: a.source, link: a.link || "",
         blurb: frontBlurb.get(a.id) || "",
@@ -358,6 +364,29 @@ async function curate(cfg, articles) {
     brief: (out && typeof out.brief === "string") ? out.brief : "",
     front: (out && Array.isArray(out.front)) ? out.front.filter((f) => f && typeof f.id === "number") : [],
   };
+}
+
+// One AI call -> a one-sentence "standfirst" for each section, keyed by index.
+// Graceful: returns {} if AI is off or the call fails (no summaries shown).
+async function summarizeSections(cfg, sections) {
+  if (!cfg.apiKey || !Array.isArray(sections) || sections.length === 0) return {};
+  const blocks = sections.map((s, i) =>
+    `${i}\t${s.name}\n` +
+    (s.articles || []).slice(0, 8).map((a) => `  - ${a.title}`).join("\n")
+  ).join("\n\n");
+  const sys = "You write the one-sentence standfirst printed under each section "
+    + "heading of a personal morning newspaper. For each section below (format "
+    + "'INDEX<TAB>Name' followed by its headlines), write ONE concise sentence "
+    + "(max ~22 words) capturing what's happening in that section today — your own "
+    + "words, neutral and specific, no lead-in like 'This section'. Respond with "
+    + 'JSON only: {"sections":[{"i":N,"summary":"..."}]}. No markdown.';
+  const out = await aiJson(cfg, sys, blocks, 1200);
+  const arr = (out && Array.isArray(out.sections)) ? out.sections : [];
+  const map = {};
+  for (const o of arr) {
+    if (o && typeof o.i === "number" && typeof o.summary === "string") map[o.i] = o.summary;
+  }
+  return map;
 }
 
 // ---- Anthropic --------------------------------------------------------------

@@ -380,6 +380,23 @@ function TheDaily:weatherHtml(cfg)
         .. table.concat(lines, "<br/>") .. "</div>\n"
 end
 
+-- Plain-text weather lines (for the navigable front page), e.g.
+-- "Springdale, AR — now 54°F, Overcast. Today 58°/41°F." Computed on-device from
+-- cfg.locations so the front page shows weather regardless of the builder.
+local function weather_text_lines(cfg)
+    local locs = cfg.locations
+    if not locs then locs = cfg.location and { cfg.location } or {} end
+    local out = {}
+    for _wi, loc in ipairs(locs) do
+        local line = weather_line(loc)
+        if line then
+            line = to_text(line) -- weather_line returns HTML; strip to plain text
+            if line ~= "" then out[#out + 1] = line end
+        end
+    end
+    return out
+end
+
 function TheDaily:buildIssue(cfg)
     local Trapper = require("ui/trapper")
     local date = os.date("%A, %B %d, %Y")
@@ -512,6 +529,8 @@ function TheDaily:getToday()
             -- Preferred: structured JSON -> navigable newspaper UI.
             local issue, jerr = self:fetchBuiltJson(cfg)
             if issue then
+                Trapper:info(_("Checking weather…"))
+                issue._weather_lines = weather_text_lines(cfg) -- computed on-device from cfg.locations
                 Trapper:reset()
                 self:_openIssue(issue)
                 logger.info("The Daily: opened navigable issue")
@@ -616,11 +635,14 @@ function TheDaily:fetchBuiltJson(cfg)
 end
 
 -- --- navigation primitives: keep exactly one of our windows shown ---
+-- Show the new screen, drop the old one, and force a full (flashing) e-ink
+-- refresh so the previous screen can't ghost/shine through the new one.
 function TheDaily:_navShow(widget)
     local old = self._cur
     self._cur = widget
     UIManager:show(widget)
     if old and old ~= widget then pcall(function() UIManager:close(old) end) end
+    pcall(function() UIManager:setDirty(widget, "full") end)
 end
 
 function TheDaily:_toDesk()
@@ -628,6 +650,12 @@ function TheDaily:_toDesk()
     self._cur = nil
     if old then pcall(function() UIManager:close(old) end) end
     UIManager:broadcastEvent(Event:new("ShowTheDesk"))
+end
+
+-- Quit KOReader entirely (drops to the stock Kindle screen). Routed through the
+-- "Exit" event so the homebrew exit-guard patch's "Leave / Stay" confirm applies.
+function TheDaily:_quitKOReader()
+    UIManager:broadcastEvent(Event:new("Exit"))
 end
 
 -- Build the id -> section-article map (articles carry their plain-text body).
@@ -664,14 +692,21 @@ end
 function TheDaily:_showFront(issue)
     local parts = {}
     if issue.date and issue.date ~= "" then parts[#parts + 1] = issue.date end
-    local w = issue.weather
-    if type(w) == "table" then
-        for _i = 1, #w do
-            local line = w[_i]
-            if type(line) == "table" then line = line.line or line.text or line.name end
-            if line and line ~= "" then parts[#parts + 1] = tostring(line) end
+    -- Weather: prefer the lines computed on-device from cfg.locations, falling
+    -- back to anything the builder embedded in the issue.
+    local wlines = issue._weather_lines
+    if type(wlines) ~= "table" or #wlines == 0 then
+        wlines = {}
+        local w = issue.weather
+        if type(w) == "table" then
+            for _i = 1, #w do
+                local line = w[_i]
+                if type(line) == "table" then line = line.line or line.text or line.name end
+                if line and line ~= "" then wlines[#wlines + 1] = tostring(line) end
+            end
         end
     end
+    for _i = 1, #wlines do parts[#parts + 1] = wlines[_i] end
     parts[#parts + 1] = ""
     parts[#parts + 1] = _("EDITOR'S BRIEF")
     parts[#parts + 1] = ""
@@ -680,6 +715,7 @@ function TheDaily:_showFront(issue)
     tv = TextViewer:new{
         title = issue.title or _("The Daily"),
         text = table.concat(parts, "\n"),
+        width = Screen:getWidth(), height = Screen:getHeight(), -- full-screen: opaque, no shine-through
         add_default_buttons = false,
         buttons_table = {
             {
@@ -692,10 +728,11 @@ function TheDaily:_showFront(issue)
             },
             {
                 { text = _("⌂ The Desk"), callback = function() self:_toDesk() end },
+                { text = _("✕ Quit KOReader"), callback = function() self:_quitKOReader() end },
             },
         },
     }
-    tv.close_callback = function() self:_toDesk() end -- root: ✕ exits to The Desk
+    tv.onClose = function() self:_quitKOReader(); return true end -- title-bar ✕ quits KOReader
     self:_navShow(tv)
 end
 
@@ -712,7 +749,7 @@ function TheDaily:_showContents(issue, backfn)
     local secs = issue.sections or {}
     for _i = 1, #secs do
         local s = secs[_i]
-        local spec = { title = s.name, articles = s.articles or {} }
+        local spec = { title = s.name, articles = s.articles or {}, summary = s.summary }
         items[#items + 1] = {
             text = (s.name or "?") .. "  (" .. tostring(#(s.articles or {})) .. ")",
             callback = function()
@@ -761,6 +798,8 @@ function TheDaily:_showList(issue, spec, backfn)
     local menu
     menu = Menu:new{
         title = spec.title or _("Stories"),
+        subtitle = (spec.summary and spec.summary ~= "") and spec.summary or nil,
+        subtitle_multilines = true, -- let the section standfirst wrap (best-effort)
         item_table = items,
         covers_fullscreen = true, is_borderless = true, is_popout = false,
         width = Screen:getWidth(), height = Screen:getHeight(),
@@ -808,6 +847,7 @@ function TheDaily:_showStory(issue, spec, idx, backfn)
     tv = TextViewer:new{
         title = to_text(a.title or spec.title or _("Story")),
         text = header .. body .. src,
+        width = Screen:getWidth(), height = Screen:getHeight(), -- full-screen: opaque, no shine-through
         add_default_buttons = false,
         buttons_table = buttons,
     }
