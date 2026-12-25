@@ -926,8 +926,15 @@ function Bible:aiComplete(ai, system, user)
         return nil, string.format(_("bad AI response (HTTP %s)"), tostring(code))
     end
     if provider == "anthropic" then
-        if parsed.content and parsed.content[1] and parsed.content[1].text then
-            return parsed.content[1].text
+        -- Newer models (claude-haiku-5-5) emit a leading "thinking" block, so
+        -- scan for the first block carrying a text field, not content[1] blindly.
+        if type(parsed.content) == "table" then
+            for _i = 1, #parsed.content do
+                local part = parsed.content[_i]
+                if type(part) == "table" and type(part.text) == "string" then
+                    return part.text
+                end
+            end
         end
         if parsed.error then
             logger.warn("Bible: Anthropic error:", parsed.error.message)

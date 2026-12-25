@@ -1,11 +1,11 @@
 # id	type	version	dist_glob	install_dir
 thedesk.koplugin	koplugin	0.6.2	thedesk.koplugin.zip	/mnt/us/koreader/plugins
-thedaily.koplugin	koplugin	0.7.0	thedaily.koplugin.zip	/mnt/us/koreader/plugins
-bible.koplugin	koplugin	0.2.2	bible.koplugin.zip	/mnt/us/koreader/plugins
+thedaily.koplugin	koplugin	0.7.1	thedaily.koplugin.zip	/mnt/us/koreader/plugins
+bible.koplugin	koplugin	0.2.3	bible.koplugin.zip	/mnt/us/koreader/plugins
 workout.koplugin	koplugin	0.2.2	workout.koplugin.zip	/mnt/us/koreader/plugins
 crossword.koplugin	koplugin	0.2.1	crossword.koplugin.zip	/mnt/us/koreader/plugins
 calendar.koplugin	koplugin	0.1.1	calendar.koplugin.zip	/mnt/us/koreader/plugins
-sketch.koplugin	koplugin	0.2.0	sketch.koplugin.zip	/mnt/us/koreader/plugins
+sketch.koplugin	koplugin	0.2.1	sketch.koplugin.zip	/mnt/us/koreader/plugins
 planner.koplugin	koplugin	0.1.2	planner.koplugin.zip	/mnt/us/koreader/plugins
 2-homebrew-menu-first.lua	file	0.1.0	2-homebrew-menu-first.lua	/mnt/us/koreader/patches
 3-exit-guard.lua	file	0.1.0	3-exit-guard.lua	/mnt/us/koreader/patches

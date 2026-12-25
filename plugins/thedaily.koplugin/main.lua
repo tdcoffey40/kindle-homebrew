@@ -285,9 +285,15 @@ function TheDaily:aiText(cfg, system, user)
     local pok, parsed = pcall(rapidjson.decode, resp)
     if not pok or not parsed then return nil end
     if provider == "anthropic" then
-        -- { content = { { type="text", text="..." } } }
-        if parsed.content and parsed.content[1] and parsed.content[1].text then
-            return parsed.content[1].text
+        -- Newer models (claude-haiku-5-5) emit a leading "thinking" block, so
+        -- scan for the first block carrying a text field, not content[1] blindly.
+        if type(parsed.content) == "table" then
+            for _i = 1, #parsed.content do
+                local part = parsed.content[_i]
+                if type(part) == "table" and type(part.text) == "string" then
+                    return part.text
+                end
+            end
         end
         if parsed.error then logger.warn("The Daily: Anthropic error:", parsed.error.message) end
         return nil
