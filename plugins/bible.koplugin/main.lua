@@ -37,6 +37,18 @@ local UIManager       = require("ui/uimanager")
 local NetworkMgr      = require("ui/network/manager")
 local LuaSettings     = require("luasettings")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local FrameContainer  = require("ui/widget/container/framecontainer")
+local CenterContainer = require("ui/widget/container/centercontainer")
+local VerticalGroup   = require("ui/widget/verticalgroup")
+local HorizontalGroup = require("ui/widget/horizontalgroup")
+local VerticalSpan    = require("ui/widget/verticalspan")
+local HorizontalSpan  = require("ui/widget/horizontalspan")
+local TextBoxWidget   = require("ui/widget/textboxwidget")
+local Button          = require("ui/widget/button")
+local Geom            = require("ui/geometry")
+local Font            = require("ui/font")
+local Size            = require("ui/size")
+local Blitbuffer      = require("ffi/blitbuffer")
 local Screen          = require("device").screen
 local lfs             = require("libs/libkoreader-lfs")
 local logger          = require("logger")
@@ -51,13 +63,13 @@ local THEDAILY_CONFIG = "/mnt/us/apps/thedaily/config.lua"
 -- ---------- defaults (used when config.lua is absent) -----------------------
 
 local DEFAULT_SOURCE_BASE = "https://raw.githubusercontent.com/tdcoffey40/bible_study/main"
-local DEFAULT_CODE        = "KJV"
+local DEFAULT_CODE        = "ESV"
 local DEFAULT_TRANSLATIONS = {
     { code = "KJV",  label = "King James",       via = "bibleapi", api = "kjv" },
     { code = "WEB",  label = "World English",    via = "bibleapi", api = "web" },
     { code = "ASV",  label = "American Standard", via = "bibleapi", api = "asv" },
     { code = "BBE",  label = "Basic English",    via = "bibleapi", api = "bbe" },
-    { code = "ESV",  label = "ESV",  via = "json" },
+    { code = "ESV",  label = "ESV",  via = "esvapi" },
     { code = "NIV",  label = "NIV",  via = "json" },
     { code = "NIRV", label = "NIrV", via = "json" },
 }
@@ -144,18 +156,22 @@ local DEFAULT_CONFIG = [[-- Bible config. Edit over USB, then re-run from the me
 --   JSON at:  source_base/<CODE>/<bookId>/<chapter>.json
 --   with shape { "reference":"...", "verses":[ {"verse":1,"text":"..."}, ... ] }
 --   bookId is lowercase & no spaces, e.g. "john", "1corinthians", "psalms".
+--   via="esvapi" fetches the ESV from the official api.esv.org (needs a free
+--   personal key in esv_api_key below — ESV is copyrighted and can't be hosted).
 -- source_base  : base URL for every via="json" translation.
+-- esv_api_key  : your free key from https://api.esv.org/account/create-application/
 -- default      : the CODE selected until you toggle another.
 -- plan         : a reading plan mapping YYYY-MM-DD -> a passage reference.
 return {
     source_base = "https://raw.githubusercontent.com/tdcoffey40/bible_study/main",
-    default = "KJV",
+    esv_api_key = "",  -- free from https://api.esv.org/account/create-application/
+    default = "ESV",
     translations = {
+        { code="ESV",  label="ESV",  via="esvapi" },
         { code="KJV",  label="King James",        via="bibleapi", api="kjv" },
         { code="WEB",  label="World English",     via="bibleapi", api="web" },
         { code="ASV",  label="American Standard", via="bibleapi", api="asv" },
         { code="BBE",  label="Basic English",     via="bibleapi", api="bbe" },
-        { code="ESV",  label="ESV",  via="json" },
         { code="NIV",  label="NIV",  via="json" },
         { code="NIRV", label="NIrV", via="json" },
     },
@@ -305,6 +321,11 @@ end
 function Bible:getSourceBase()
     local cfg = self:configTable()
     return (cfg and cfg.source_base) or DEFAULT_SOURCE_BASE
+end
+
+function Bible:getEsvKey()
+    local cfg = self:configTable()
+    return cfg and cfg.esv_api_key or ""
 end
 
 function Bible:getDefaultCode()
@@ -489,6 +510,50 @@ function Bible:fetchChapter(code, book, chapter)
         return chap
     end
 
+    if rec.via == "esvapi" then
+        local key = self:getEsvKey()
+        if not key or key == "" then
+            return nil, _("ESV needs a free key from api.esv.org.\n" ..
+                "Add esv_api_key to /mnt/us/apps/bible/config.lua,\n" ..
+                "or pick another translation in Settings ▸ Translation.")
+        end
+        local url = "https://api.esv.org/v3/passage/text/?q=" .. url_encode_ref(book.name .. " " .. chapter)
+            .. "&include-headings=false&include-footnotes=false&include-passage-references=false"
+            .. "&include-short-copyright=false&include-verse-numbers=true&include-first-verse-numbers=true"
+            .. "&include-passage-horizontal-lines=false&include-heading-horizontal-lines=false&indent-paragraphs=0"
+        local resp, httpcode = http_do{ url = url, headers = { ["Authorization"] = "Token " .. key } }
+        if not resp then return nil, string.format(_("Network error: %s"), tostring(httpcode)) end
+        if type(httpcode) == "number" and httpcode == 401 then
+            return nil, _("ESV key was rejected (401). Check esv_api_key in the bible config.")
+        end
+        if (type(httpcode) == "number" and httpcode >= 400) or resp == "" then
+            return nil, string.format(_("ESV fetch failed (%s)."), tostring(httpcode))
+        end
+        local pok, parsed = pcall(rj.decode, resp)
+        if not pok or type(parsed) ~= "table" or type(parsed.passages) ~= "table" or not parsed.passages[1] then
+            return nil, _("Could not read the ESV response.")
+        end
+        local body = tostring(parsed.passages[1])
+        local positions = {}
+        for pos, num in body:gmatch("()%[(%d+)%]") do
+            positions[#positions + 1] = { pos = pos, num = tonumber(num) }
+        end
+        local verses = {}
+        if #positions == 0 then
+            verses[1] = { verse = 1, text = clean(body) }
+        else
+            for pi = 1, #positions do
+                local marker_len = #("[" .. positions[pi].num .. "]")
+                local text_start = positions[pi].pos + marker_len
+                local text_end = positions[pi + 1] and (positions[pi + 1].pos - 1) or #body
+                verses[#verses + 1] = { verse = positions[pi].num, text = clean(body:sub(text_start, text_end)) }
+            end
+        end
+        local chap = { reference = parsed.canonical or (book.name .. " " .. chapter), verses = verses }
+        self:writeCache(code, book.id, chapter, chap)
+        return chap
+    end
+
     -- bible-api.com: request the whole chapter, cache it, slice later.
     local api = rec.api or "web"
     local url = string.format("https://bible-api.com/%s?translation=%s",
@@ -636,30 +701,139 @@ function Bible:chapterBrowser(book)
     UIManager:show(self._menu)
 end
 
+-- A small framed button for the verse-tile bars.
+function Bible:_vbtn(label, w, cb, enabled)
+    return Button:new{
+        text = label, width = w, height = Screen:scaleBySize(46), align = "center",
+        bordersize = Size.border.window, radius = Size.radius.window,
+        margin = 0, padding = Size.padding.default,
+        text_font_face = "cfont", text_font_size = 16,
+        enabled = enabled ~= false, callback = cb,
+    }
+end
+
+-- Pick a chapter: fetch it (cache-or-online), then show its verses as tiles.
 function Bible:verseBrowser(book, chapter)
     self:closeMenu()
-    local item_table = {
-        { text = "< " .. string.format(_("%s chapters"), book.name), back = true },
-        { text = _("All verses"), all = true },
-        { text = _("Choose verse range…"), range = true },
-    }
-    self._menu = Menu:new{
-        title = string.format("%s %d", book.name, chapter),
-        item_table = item_table,
-        is_borderless = true, is_popout = false,
-        width = Screen:getWidth(), height = Screen:getHeight(),
-        onMenuSelect = function(_m, item)
-            if item.back then
+    local code = self:getTranslation()
+    local cached = self:readCache(code, book.id, chapter)
+    if cached then self:showVerseTiles(book, chapter, cached); return end
+    NetworkMgr:runWhenOnline(function()
+        local Trapper = require("ui/trapper")
+        Trapper:wrap(function()
+            Trapper:info(string.format(_("Fetching %s %d…"), book.name, chapter))
+            local chap, err = self:fetchChapter(code, book, chapter)
+            Trapper:reset()
+            if not chap then
+                UIManager:show(InfoMessage:new{ text = err or _("Could not fetch passage.") })
                 self:chapterBrowser(book)
-            elseif item.all then
-                self:closeMenu(); self:openPassage(book, chapter)
-            elseif item.range then
-                self:closeMenu(); self:promptVerseRange(book, chapter)
+                return
             end
-        end,
-        close_callback = function() self._menu = nil; self:returnToDesk() end,
+            self:showVerseTiles(book, chapter, chap)
+        end)
+    end)
+end
+
+-- Full-screen grid of verse-number tiles (paginated for long chapters).
+function Bible:showVerseTiles(book, chapter, chap, page)
+    self:closeMenu()
+    page = page or 1
+    local verses = {}
+    for _vi = 1, #(chap.verses or {}) do
+        local n = tonumber(chap.verses[_vi].verse)
+        if n then verses[#verses + 1] = n end
+    end
+    if #verses == 0 then self:showChapter(book, chapter, chap); return end
+
+    local scr_w, scr_h = Screen:getWidth(), Screen:getHeight()
+    local margin = Screen:scaleBySize(16)
+    local gap = Screen:scaleBySize(8)
+    local inner_w = scr_w - 2 * margin
+    local cols = 6
+    local tile_w = math.floor((inner_w - (cols - 1) * gap) / cols)
+    local tile_h = Screen:scaleBySize(60)
+
+    local title = TextBoxWidget:new{
+        text = string.format(_("%s %d — tap a verse"), book.name, chapter),
+        face = Font:getFace("cfont", 22), bold = true, alignment = "center", width = inner_w }
+
+    local bar_w = math.floor((inner_w - 2 * gap) / 3)
+    local topbar = HorizontalGroup:new{ align = "center",
+        self:_vbtn("< " .. _("Chapters"), bar_w, function() self:chapterBrowser(book) end),
+        HorizontalSpan:new{ width = gap },
+        self:_vbtn(_("Whole chapter"), bar_w, function()
+            self:closeMenu(); self:showChapter(book, chapter, chap) end),
+        HorizontalSpan:new{ width = gap },
+        self:_vbtn(_("⌂ Desk"), bar_w, function() self:closeMenu(); self:returnToDesk() end),
     }
-    UIManager:show(self._menu)
+
+    -- how many rows fit between the top bar and the pager
+    local reserved = Screen:scaleBySize(8 + 34 + 8 + 46 + 12 + 52 + 10)
+    local grid_h = scr_h - 2 * margin - reserved
+    local rows = math.max(1, math.floor((grid_h + gap) / (tile_h + gap)))
+    local per_page = cols * rows
+    local total_pages = math.max(1, math.ceil(#verses / per_page))
+    if page > total_pages then page = total_pages end
+    if page < 1 then page = 1 end
+
+    local grid = VerticalGroup:new{ align = "center" }
+    local start_i = (page - 1) * per_page + 1
+    local end_i = math.min(#verses, start_i + per_page - 1)
+    local i = start_i
+    while i <= end_i do
+        local row = HorizontalGroup:new{ align = "center" }
+        for c = 1, cols do
+            if i <= end_i then
+                local n = verses[i]
+                table.insert(row, Button:new{
+                    text = tostring(n), width = tile_w, height = tile_h, align = "center",
+                    bordersize = Size.border.default, radius = 0, margin = 0, padding = 0,
+                    text_font_face = "cfont", text_font_size = 20,
+                    callback = function()
+                        self:closeMenu(); self:showChapter(book, chapter, chap, n, n)
+                    end,
+                })
+                i = i + 1
+            else
+                table.insert(row, HorizontalSpan:new{ width = tile_w })
+            end
+            if c < cols then table.insert(row, HorizontalSpan:new{ width = gap }) end
+        end
+        table.insert(grid, row)
+        table.insert(grid, VerticalSpan:new{ width = gap })
+    end
+
+    local content = VerticalGroup:new{ align = "center",
+        VerticalSpan:new{ width = Screen:scaleBySize(8) },
+        title,
+        VerticalSpan:new{ width = Screen:scaleBySize(8) },
+        topbar,
+        VerticalSpan:new{ width = Screen:scaleBySize(12) },
+        grid,
+    }
+    if total_pages > 1 then
+        local pw = Screen:scaleBySize(150)
+        local label = TextBoxWidget:new{
+            text = string.format(_("Page %d / %d"), page, total_pages),
+            face = Font:getFace("cfont", 16), alignment = "center", width = Screen:scaleBySize(150) }
+        table.insert(content, HorizontalGroup:new{ align = "center",
+            self:_vbtn(_("Prev"), pw, (page > 1) and function()
+                self:showVerseTiles(book, chapter, chap, page - 1) end or nil, page > 1),
+            HorizontalSpan:new{ width = gap },
+            CenterContainer:new{ dimen = Geom:new{ w = Screen:scaleBySize(150), h = Screen:scaleBySize(46) }, label },
+            HorizontalSpan:new{ width = gap },
+            self:_vbtn(_("Next"), pw, (page < total_pages) and function()
+                self:showVerseTiles(book, chapter, chap, page + 1) end or nil, page < total_pages),
+        })
+    end
+
+    self._menu = FrameContainer:new{
+        width = scr_w, height = scr_h,
+        background = Blitbuffer.COLOR_WHITE, bordersize = 0, padding = 0, margin = 0,
+        CenterContainer:new{ dimen = Geom:new{ w = scr_w, h = scr_h }, content },
+    }
+    self._menu.covers_fullscreen = true
+    UIManager:show(self._menu, "full")
 end
 
 function Bible:promptVerseRange(book, chapter)
