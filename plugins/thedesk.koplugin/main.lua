@@ -344,6 +344,8 @@ function TheDesk:makeTile(def, w, h)
 end
 
 function TheDesk:openDesk(page)
+    -- Idempotent: never stack two Desks if ShowTheDesk fires more than once.
+    if self.desk then UIManager:close(self.desk); self.desk = nil end
     local scr_w, scr_h = Screen:getWidth(), Screen:getHeight()
     local cols   = 2
     local gap    = Screen:scaleBySize(12)

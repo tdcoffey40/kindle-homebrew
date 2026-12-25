@@ -950,7 +950,10 @@ function Workout:openPlanMenu()
         width = Screen:getWidth(),
         height = Screen:getHeight(),
         onMenuSelect = function(_m, item) if item.callback then item.callback() end end,
-        close_callback = function() if self._browse then UIManager:close(self._browse) end end,
+        close_callback = function()
+            if self._browse then UIManager:close(self._browse); self._browse = nil end
+            self:openHome()
+        end,
     }
     UIManager:show(self._browse)
 end
@@ -1057,7 +1060,10 @@ function Workout:recentMenu()
         width = Screen:getWidth(),
         height = Screen:getHeight(),
         onMenuSelect = function(_m, item) if item.callback then item.callback() end end,
-        close_callback = function() if self._recent then UIManager:close(self._recent) end end,
+        close_callback = function()
+            if self._recent then UIManager:close(self._recent); self._recent = nil end
+            self:openHome()
+        end,
     }
     UIManager:show(self._recent)
 end
@@ -1219,12 +1225,64 @@ end
 
 -- ---------- home launcher (WorkoutOpen) --------------------------------------
 
+-- Return to The Desk home screen (falls through to the file manager if The Desk
+-- isn't installed). Used when leaving Workout entirely.
+function Workout:returnToDesk()
+    UIManager:nextTick(function()
+        UIManager:broadcastEvent(require("ui/event"):new("ShowTheDesk"))
+    end)
+end
+
+-- Full-screen equipment + focus settings, reachable from the Workout home. Each
+-- row toggles on tap and saves immediately (LuaSettings, persists across
+-- restarts). Back/close returns to the Workout home.
+function Workout:settingsView()
+    local menu
+    local function build()
+        local prefs = self:getPrefs()
+        local items = {}
+        items[#items + 1] = { text = "—  " .. _("Equipment") .. "  —" }
+        for _ei = 1, #EQUIPMENT do
+            local e = EQUIPMENT[_ei]
+            local on = prefs.equipment[e.key] == true
+            items[#items + 1] = { text = (on and "[✓]  " or "[  ]  ") .. tostring(e.label), eq = e.key }
+        end
+        items[#items + 1] = { text = "—  " .. _("Focus") .. "  —" }
+        for _fi = 1, #FOCUS do
+            local f = FOCUS[_fi]
+            local on = prefs.focus[f.key] == true
+            items[#items + 1] = { text = (on and "[✓]  " or "[  ]  ") .. tostring(f.label), fc = f.key }
+        end
+        return items
+    end
+    menu = Menu:new{
+        title = _("Equipment & goals"),
+        subtitle = _("Tap to toggle — saved automatically"),
+        item_table = build(),
+        is_borderless = true, is_popout = false,
+        width = Screen:getWidth(), height = Screen:getHeight(),
+        onMenuSelect = function(_m, item)
+            if item.eq then self:toggleEquipment(item.eq)
+            elseif item.fc then self:toggleFocus(item.fc)
+            else return end
+            _m:switchItemTable(_("Equipment & goals"), build()) -- refresh the checkmarks in place
+        end,
+        close_callback = function()
+            if self._settingsView then UIManager:close(self._settingsView); self._settingsView = nil end
+            self:openHome() -- back to the Workout home
+        end,
+    }
+    self._settingsView = menu
+    UIManager:show(menu)
+end
+
 function Workout:openHome()
     local items = {
         { text = _("New workout (AI)"), callback = function() self:closeHome(); self:newWorkoutAI() end },
         { text = _("Build without AI"), callback = function() self:closeHome(); self:buildOffline() end },
         { text = _("My workouts"),      callback = function() self:closeHome(); self:openPlanMenu() end },
         { text = _("Recent / repeat"),  callback = function() self:closeHome(); self:recentMenu() end },
+        { text = _("Equipment & goals"), callback = function() self:closeHome(); self:settingsView() end },
     }
     self._home = Menu:new{
         title = _("Workout"),
@@ -1234,7 +1292,10 @@ function Workout:openHome()
         width = Screen:getWidth(),
         height = Screen:getHeight(),
         onMenuSelect = function(_m, item) if item.callback then item.callback() end end,
-        close_callback = function() if self._home then UIManager:close(self._home) end end,
+        close_callback = function()
+            if self._home then UIManager:close(self._home); self._home = nil end
+            self:returnToDesk() -- leaving Workout returns to The Desk
+        end,
     }
     UIManager:show(self._home)
 end

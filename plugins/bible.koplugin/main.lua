@@ -545,7 +545,8 @@ function Bible:showChapter(book, chapter, chap, vstart, vend)
     local s = self:settings()
     s:saveSetting("last_reference", ref); s:flush()
 
-    UIManager:show(TextViewer:new{ title = ref, text = text })
+    UIManager:show(TextViewer:new{ title = ref, text = text,
+        close_callback = function() self:returnToDesk() end })
 end
 
 -- Open a browsed passage: cache first, else go online (Trapper + NetworkMgr).
@@ -582,6 +583,15 @@ function Bible:closeMenu()
     if self._menu then UIManager:close(self._menu); self._menu = nil end
 end
 
+-- Return to The Desk home screen (falls through to the file manager if The Desk
+-- isn't installed). Used when leaving Bible entirely (menu ✕ or closing a
+-- passage); in-app "< back" items navigate up instead and never call this.
+function Bible:returnToDesk()
+    UIManager:nextTick(function()
+        UIManager:broadcastEvent(require("ui/event"):new("ShowTheDesk"))
+    end)
+end
+
 function Bible:bookBrowser()
     self:closeMenu()
     local item_table = {}
@@ -601,7 +611,7 @@ function Bible:bookBrowser()
         onMenuSelect = function(_m, item)
             if item.book then self:chapterBrowser(item.book) end
         end,
-        close_callback = function() self._menu = nil end,
+        close_callback = function() self._menu = nil; self:returnToDesk() end,
     }
     UIManager:show(self._menu)
 end
@@ -621,7 +631,7 @@ function Bible:chapterBrowser(book)
             if item.back then self:bookBrowser()
             elseif item.chapter then self:verseBrowser(book, item.chapter) end
         end,
-        close_callback = function() self._menu = nil end,
+        close_callback = function() self._menu = nil; self:returnToDesk() end,
     }
     UIManager:show(self._menu)
 end
@@ -647,7 +657,7 @@ function Bible:verseBrowser(book, chapter)
                 self:closeMenu(); self:promptVerseRange(book, chapter)
             end
         end,
-        close_callback = function() self._menu = nil end,
+        close_callback = function() self._menu = nil; self:returnToDesk() end,
     }
     UIManager:show(self._menu)
 end
@@ -802,7 +812,7 @@ function Bible:textSearch(query)
                 self:openPassage(item.res.book, item.res.chapter, item.res.verse, item.res.verse)
             end
         end,
-        close_callback = function() self._menu = nil end,
+        close_callback = function() self._menu = nil; self:returnToDesk() end,
     }
     UIManager:show(self._menu)
 end
@@ -869,7 +879,8 @@ function Bible:showGenericPassage(passage)
         passage.reference, passage.translation_name or "", render_paragraph(passage.verses))
     local s = self:settings()
     s:saveSetting("last_reference", passage.reference); s:flush()
-    UIManager:show(TextViewer:new{ title = passage.reference, text = text })
+    UIManager:show(TextViewer:new{ title = passage.reference, text = text,
+        close_callback = function() self:returnToDesk() end })
 end
 
 -- ---------- AI (Anthropic / OpenAI-compatible, reused from The Daily) --------
@@ -971,7 +982,7 @@ function Bible:promptReference(title, on_submit)
         input = self:settings():readSetting("last_reference") or "",
         input_hint = _("e.g. John 3:16 or Psalm 23"),
         buttons = {{
-            { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+            { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog); self:returnToDesk() end },
             { text = _("Go"), is_enter_default = true, callback = function()
                 local ref = dialog:getInputText()
                 UIManager:close(dialog)
@@ -1049,7 +1060,7 @@ function Bible:lectioDivina()
                         self:lectioForReference(ref)
                     end)
                 end }},
-                {{ text = _("Cancel"), callback = function() UIManager:close(dialog) end }},
+                {{ text = _("Cancel"), callback = function() UIManager:close(dialog); self:returnToDesk() end }},
             },
         }
         UIManager:show(dialog)
