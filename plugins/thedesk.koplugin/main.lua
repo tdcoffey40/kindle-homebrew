@@ -296,6 +296,8 @@ function TheDesk:tileDefs()
             self:fire("SketchOpen", _("The Sketch plugin isn't installed.")) end },
         { title = _("Calendar"), action = function()
             self:fire("ShowCalendar", _("The Calendar plugin isn't installed.")) end },
+        { title = _("Weather"), action = function()
+            self:fire("ShowWeather", _("The Weather plugin isn't installed.")) end },
         -- Notes + utilities
         { title = _("New note"), action = function()
             self:closeDesk(); self:newNote() end },
