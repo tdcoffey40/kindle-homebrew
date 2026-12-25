@@ -57,6 +57,7 @@ local _               = require("gettext")
 local APP_DIR         = "/mnt/us/apps/bible"
 local SETTINGS_FILE   = APP_DIR .. "/settings.lua"
 local CACHE_DIR       = APP_DIR .. "/cache"
+local VERSIONS_DIR    = APP_DIR .. "/versions"  -- sideloaded via="local" translations
 local CONFIG          = APP_DIR .. "/config.lua"
 local THEDAILY_CONFIG = "/mnt/us/apps/thedaily/config.lua"
 
@@ -65,13 +66,11 @@ local THEDAILY_CONFIG = "/mnt/us/apps/thedaily/config.lua"
 local DEFAULT_SOURCE_BASE = "https://raw.githubusercontent.com/tdcoffey40/bible_study/main"
 local DEFAULT_CODE        = "ESV"
 local DEFAULT_TRANSLATIONS = {
-    { code = "KJV",  label = "King James",       via = "bibleapi", api = "kjv" },
-    { code = "WEB",  label = "World English",    via = "bibleapi", api = "web" },
-    { code = "ASV",  label = "American Standard", via = "bibleapi", api = "asv" },
-    { code = "BBE",  label = "Basic English",    via = "bibleapi", api = "bbe" },
-    { code = "ESV",  label = "ESV",  via = "esvapi" },
-    { code = "NIV",  label = "NIV",  via = "json" },
-    { code = "NIRV", label = "NIrV", via = "json" },
+    { code = "ESV", label = "ESV",             via = "local" },
+    { code = "KJV", label = "King James",      via = "local" },
+    { code = "WEB", label = "World English",   via = "local" },
+    { code = "ASV", label = "American Standard", via = "local" },
+    { code = "YLT", label = "Young's Literal", via = "local" },
 }
 
 -- ---------- the 66 books ----------------------------------------------------
@@ -156,24 +155,21 @@ local DEFAULT_CONFIG = [[-- Bible config. Edit over USB, then re-run from the me
 --   JSON at:  source_base/<CODE>/<bookId>/<chapter>.json
 --   with shape { "reference":"...", "verses":[ {"verse":1,"text":"..."}, ... ] }
 --   bookId is lowercase & no spaces, e.g. "john", "1corinthians", "psalms".
---   via="esvapi" fetches the ESV from the official api.esv.org (needs a free
---   personal key in esv_api_key below — ESV is copyrighted and can't be hosted).
+--   via="local" reads a sideloaded translation from the device at
+--   /mnt/us/apps/bible/versions/<CODE>/<bookId>.json (an array of chapters,
+--   each an array of verse strings) — fully offline, no network needed.
 -- source_base  : base URL for every via="json" translation.
--- esv_api_key  : your free key from https://api.esv.org/account/create-application/
 -- default      : the CODE selected until you toggle another.
 -- plan         : a reading plan mapping YYYY-MM-DD -> a passage reference.
 return {
     source_base = "https://raw.githubusercontent.com/tdcoffey40/bible_study/main",
-    esv_api_key = "",  -- free from https://api.esv.org/account/create-application/
     default = "ESV",
     translations = {
-        { code="ESV",  label="ESV",  via="esvapi" },
-        { code="KJV",  label="King James",        via="bibleapi", api="kjv" },
-        { code="WEB",  label="World English",     via="bibleapi", api="web" },
-        { code="ASV",  label="American Standard", via="bibleapi", api="asv" },
-        { code="BBE",  label="Basic English",     via="bibleapi", api="bbe" },
-        { code="NIV",  label="NIV",  via="json" },
-        { code="NIRV", label="NIrV", via="json" },
+        { code="ESV", label="ESV",             via="local" },
+        { code="KJV", label="King James",      via="local" },
+        { code="WEB", label="World English",   via="local" },
+        { code="ASV", label="American Standard", via="local" },
+        { code="YLT", label="Young's Literal", via="local" },
     },
     plan = {
         ["2026-12-22"] = "John 1",
@@ -321,11 +317,6 @@ end
 function Bible:getSourceBase()
     local cfg = self:configTable()
     return (cfg and cfg.source_base) or DEFAULT_SOURCE_BASE
-end
-
-function Bible:getEsvKey()
-    local cfg = self:configTable()
-    return cfg and cfg.esv_api_key or ""
 end
 
 function Bible:getDefaultCode()
@@ -510,46 +501,27 @@ function Bible:fetchChapter(code, book, chapter)
         return chap
     end
 
-    if rec.via == "esvapi" then
-        local key = self:getEsvKey()
-        if not key or key == "" then
-            return nil, _("ESV needs a free key from api.esv.org.\n" ..
-                "Add esv_api_key to /mnt/us/apps/bible/config.lua,\n" ..
-                "or pick another translation in Settings ▸ Translation.")
+    if rec.via == "local" then
+        -- Sideloaded translation: VERSIONS_DIR/<CODE>/<bookId>.json is a JSON
+        -- array of chapters; each chapter is an array of verse strings.
+        local path = string.format("%s/%s/%s.json", VERSIONS_DIR, rec.code, book.id)
+        local f = io.open(path, "r")
+        if not f then
+            return nil, string.format(
+                _("%s isn't installed on this device yet.\n(Expected %s)"), rec.code, path)
         end
-        local url = "https://api.esv.org/v3/passage/text/?q=" .. url_encode_ref(book.name .. " " .. chapter)
-            .. "&include-headings=false&include-footnotes=false&include-passage-references=false"
-            .. "&include-short-copyright=false&include-verse-numbers=true&include-first-verse-numbers=true"
-            .. "&include-passage-horizontal-lines=false&include-heading-horizontal-lines=false&indent-paragraphs=0"
-        local resp, httpcode = http_do{ url = url, headers = { ["Authorization"] = "Token " .. key } }
-        if not resp then return nil, string.format(_("Network error: %s"), tostring(httpcode)) end
-        if type(httpcode) == "number" and httpcode == 401 then
-            return nil, _("ESV key was rejected (401). Check esv_api_key in the bible config.")
+        local raw = f:read("*a"); f:close()
+        local pok, arr = pcall(rj.decode, raw)
+        if not pok or type(arr) ~= "table" then
+            return nil, string.format(_("Could not read the local %s file."), rec.code)
         end
-        if (type(httpcode) == "number" and httpcode >= 400) or resp == "" then
-            return nil, string.format(_("ESV fetch failed (%s)."), tostring(httpcode))
-        end
-        local pok, parsed = pcall(rj.decode, resp)
-        if not pok or type(parsed) ~= "table" or type(parsed.passages) ~= "table" or not parsed.passages[1] then
-            return nil, _("Could not read the ESV response.")
-        end
-        local body = tostring(parsed.passages[1])
-        local positions = {}
-        for pos, num in body:gmatch("()%[(%d+)%]") do
-            positions[#positions + 1] = { pos = pos, num = tonumber(num) }
+        local ch = arr[chapter]
+        if type(ch) ~= "table" then
+            return nil, string.format(_("%s %d isn't in the local %s file."), book.name, chapter, rec.code)
         end
         local verses = {}
-        if #positions == 0 then
-            verses[1] = { verse = 1, text = clean(body) }
-        else
-            for pi = 1, #positions do
-                local marker_len = #("[" .. positions[pi].num .. "]")
-                local text_start = positions[pi].pos + marker_len
-                local text_end = positions[pi + 1] and (positions[pi + 1].pos - 1) or #body
-                verses[#verses + 1] = { verse = positions[pi].num, text = clean(body:sub(text_start, text_end)) }
-            end
-        end
-        local chap = { reference = parsed.canonical or (book.name .. " " .. chapter), verses = verses }
+        for vi = 1, #ch do verses[#verses + 1] = { verse = vi, text = tostring(ch[vi]) } end
+        local chap = { reference = book.name .. " " .. chapter, verses = verses }
         self:writeCache(code, book.id, chapter, chap)
         return chap
     end
@@ -996,7 +968,9 @@ end
 function Bible:translationMenu()
     local items = {}
     for _idx, t in ipairs(self:getTranslations()) do
-        local via = (t.via == "json") and _("your repo") or _("bible-api.com")
+        local via = (t.via == "local" and _("on device"))
+            or (t.via == "json" and _("your repo"))
+            or _("bible-api.com")
         items[#items + 1] = {
             text = string.format("%s — %s (%s)", t.code, t.label, via),
             checked_func = function() return self:getTranslation() == t.code end,
