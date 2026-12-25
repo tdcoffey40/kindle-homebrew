@@ -363,7 +363,14 @@ async function aiText(cfg, system, user, maxTokens) {
   const t = await r.text();
   if (!r.ok) throw new Error(`anthropic ${r.status}: ${t.slice(0, 180)}`);
   let j; try { j = JSON.parse(t); } catch { throw new Error(`anthropic non-JSON body: ${t.slice(0, 160)}`); }
-  if (j && j.content && j.content[0] && j.content[0].text) return j.content[0].text;
+  // Newer models may emit a leading "thinking" block, so take the text block(s),
+  // not content[0] blindly.
+  const blocks = (j && Array.isArray(j.content)) ? j.content : [];
+  const text = blocks
+    .filter((b) => b && b.type === "text" && typeof b.text === "string")
+    .map((b) => b.text)
+    .join("");
+  if (text) return text;
   throw new Error(`anthropic no text block (stop=${j && j.stop_reason}): ${JSON.stringify(j).slice(0, 160)}`);
 }
 
