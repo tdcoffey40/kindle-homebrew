@@ -138,20 +138,57 @@ local function http_do(opts)
     return table.concat(chunks), code
 end
 
--- Base64-encode raw bytes using luasocket's C mime filter (fast enough for a
--- multi-hundred-KB PNG; a pure-Lua encoder would take many seconds on this CPU).
+-- Base64 alphabet, indexed 0..63.
+local B64_TBL = {}
+do
+    local s = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    for i = 1, 64 do B64_TBL[i - 1] = s:sub(i, i) end
+end
+
+-- Dependency-free base64 (arithmetic only; LuaJIT handles a few hundred KB
+-- quickly enough). Used as a fallback when luasocket's mime filter is absent.
+local function b64_pure(data)
+    local out, oi = {}, 0
+    local n = #data
+    local byte, concat, floor, tbl = string.byte, table.concat, math.floor, B64_TBL
+    local i = 1
+    while i <= n do
+        local b1 = byte(data, i)
+        local b2 = byte(data, i + 1) -- nil past the end
+        local b3 = byte(data, i + 2)
+        out[oi + 1] = tbl[floor(b1 / 4)]
+        out[oi + 2] = tbl[(b1 % 4) * 16 + (b2 and floor(b2 / 16) or 0)]
+        out[oi + 3] = b2 and tbl[(b2 % 16) * 4 + (b3 and floor(b3 / 64) or 0)] or "="
+        out[oi + 4] = b3 and tbl[b3 % 64] or "="
+        oi = oi + 4
+        i = i + 3
+    end
+    return concat(out)
+end
+
+-- Returns (b64) or (nil, reason). Tries luasocket's fast C mime filter first,
+-- then falls back to the pure-Lua encoder so a missing/odd mime can't break us.
 local function b64_bytes(data)
-    if not data or #data == 0 then return nil end
+    if not data or #data == 0 then return nil, _("image data was empty") end
     local ok, mime = pcall(require, "mime")
-    if not ok or not mime then return nil end
-    local ltn12 = require("ltn12")
-    local out = {}
-    local okp = pcall(function()
-        ltn12.pump.all(ltn12.source.string(data),
-            ltn12.sink.chain(mime.encode("base64"), ltn12.sink.table(out)))
-    end)
-    if not okp then return nil end
-    return (table.concat(out):gsub("%s", ""))
+    if ok and mime then
+        local okl, ltn12 = pcall(require, "ltn12")
+        if okl and ltn12 then
+            local out = {}
+            local okp = pcall(function()
+                ltn12.pump.all(ltn12.source.string(data),
+                    ltn12.sink.chain(mime.encode("base64"), ltn12.sink.table(out)))
+            end)
+            if okp then
+                local s = (table.concat(out):gsub("%s", ""))
+                if #s > 0 then return s end
+            end
+        end
+    end
+    -- Fallback: pure-Lua encoder.
+    local okf, s = pcall(b64_pure, data)
+    if okf and type(s) == "string" and #s > 0 then return s end
+    return nil, string.format(_("base64 encoding failed (mime=%s)"), tostring(ok))
 end
 
 local function load_ai()
@@ -666,11 +703,17 @@ function SketchCanvas:toText()
     UIManager:nextTick(function()
         local text, err
         local raw = read_file(png_path, "rb")
-        local b64 = raw and b64_bytes(raw) or nil
-        if not b64 then
-            err = _("could not read or encode the page image")
+        if not raw then
+            err = string.format(_("could not read the exported PNG (%s)"), tostring(png_path))
+        elseif #raw == 0 then
+            err = _("the exported PNG was empty (0 bytes)")
         else
-            text, err = transcribe(ai, b64)
+            local b64, berr = b64_bytes(raw)
+            if not b64 then
+                err = berr or _("could not encode the page image")
+            else
+                text, err = transcribe(ai, b64)
+            end
         end
         UIManager:close(wait)
         self:fullRefresh()
