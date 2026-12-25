@@ -21,6 +21,7 @@ local HorizontalGroup = require("ui/widget/horizontalgroup")
 local VerticalSpan    = require("ui/widget/verticalspan")
 local HorizontalSpan  = require("ui/widget/horizontalspan")
 local TextBoxWidget   = require("ui/widget/textboxwidget")
+local Menu            = require("ui/widget/menu")
 local Button          = require("ui/widget/button")
 local Geom            = require("ui/geometry")
 local Font            = require("ui/font")
@@ -92,7 +93,7 @@ function TheDesk:saveNote(text, path)
     UIManager:show(InfoMessage:new{ timeout = 2, text = string.format(_("Saved:\n%s"), path) })
 end
 
-function TheDesk:noteEditor(title, initial, path)
+function TheDesk:noteEditor(title, initial, path, on_done)
     local dialog
     dialog = InputDialog:new{
         title = title,
@@ -101,11 +102,15 @@ function TheDesk:noteEditor(title, initial, path)
         allow_newline = true,
         fullscreen = true,
         buttons = {{
-            { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+            { text = _("Cancel"), id = "close", callback = function()
+                UIManager:close(dialog)
+                if on_done then on_done() end
+            end },
             { text = _("Save"), is_enter_default = true, callback = function()
                 local text = dialog:getInputText()
                 UIManager:close(dialog)
                 self:saveNote(text, path)
+                if on_done then on_done() end
             end },
         }},
     }
@@ -114,6 +119,104 @@ function TheDesk:noteEditor(title, initial, path)
 end
 
 function TheDesk:newNote() self:noteEditor(_("New note")) end
+
+-- ---------- notes browser (framed, in-app; replaces the file manager) -------
+
+-- Return to The Desk home screen: it stays open beneath launched views, so
+-- just refresh it; rebuild only if it isn't up (e.g. launched from the menu).
+function TheDesk:returnToDesk()
+    if self.desk then UIManager:setDirty(self.desk, "full") else self:openDesk() end
+end
+
+-- A full-screen, framed browser scoped to the Notes folder (not KOReader's
+-- document file manager). Lists sub-folders and notes; tap a note to edit,
+-- tap "+ New note" to create one. The ✕ / home button returns to The Desk.
+function TheDesk:notesBrowser(dir)
+    dir = dir or NOTES_DIR
+    ensure_dir(NOTES_DIR)
+    local scr_w, scr_h = Screen:getWidth(), Screen:getHeight()
+    local menu, refresh  -- forward declarations for the item callbacks
+
+    local function title_for(d)
+        if d == NOTES_DIR then return _("Notes") end
+        return (d:match("([^/]+)$") or _("Notes")) .. "/"
+    end
+
+    local function build()
+        local items = {}
+        items[#items + 1] = { text = _("+ New note"), bold = true, callback = function()
+            self:noteEditor(_("New note"), nil, nil, refresh)
+        end }
+        if dir ~= NOTES_DIR then
+            items[#items + 1] = { text = _(".. up a folder"), callback = function()
+                UIManager:close(menu)
+                self:notesBrowser(dir:match("^(.*)/[^/]+$") or NOTES_DIR)
+            end }
+        end
+        local folders, files = {}, {}
+        for name in lfs.dir(dir) do
+            if name ~= "." and name ~= ".." then
+                local p = dir .. "/" .. name
+                local mode = lfs.attributes(p, "mode")
+                if mode == "directory" then
+                    folders[#folders + 1] = name
+                elseif name:match("%.md$") or name:match("%.txt$") then
+                    files[#files + 1] = { name = name, path = p,
+                        mtime = lfs.attributes(p, "modification") or 0 }
+                end
+            end
+        end
+        table.sort(folders)
+        table.sort(files, function(a, b) return a.mtime > b.mtime end)
+        for _fi = 1, #folders do
+            local sub = dir .. "/" .. folders[_fi]
+            items[#items + 1] = { text = folders[_fi] .. "/", callback = function()
+                UIManager:close(menu); self:notesBrowser(sub)
+            end }
+        end
+        for _fj = 1, #files do
+            local fe = files[_fj]
+            local disp = fe.name:gsub("%.md$", ""):gsub("%.txt$", "")
+            items[#items + 1] = {
+                text = disp,
+                mandatory = os.date("%b %d", fe.mtime),
+                callback = function()
+                    local f = io.open(fe.path, "r")
+                    local body = f and f:read("*a") or ""
+                    if f then f:close() end
+                    self:noteEditor(_("Edit note"), body, fe.path, refresh)
+                end,
+            }
+        end
+        if #folders == 0 and #files == 0 then
+            items[#items + 1] = { text = _("(No notes yet — tap “+ New note”.)") }
+        end
+        return items
+    end
+
+    menu = Menu:new{
+        title = title_for(dir),
+        item_table = build(),
+        is_borderless = true,
+        is_popout = false,
+        covers_fullscreen = true,
+        width = scr_w, height = scr_h,
+        title_bar_left_icon = "home",
+        onLeftButtonTap = function()
+            UIManager:close(menu); self:returnToDesk()
+        end,
+        onMenuSelect = function(_m, item)
+            if item.callback then item.callback() end
+        end,
+        close_callback = function() self:returnToDesk() end,
+    }
+    refresh = function()
+        if menu then menu:switchItemTable(title_for(dir), build()) end
+    end
+    self.notes_menu = menu
+    UIManager:show(menu)
+    UIManager:setDirty(menu, "full")
+end
 
 function TheDesk:editLatestNote()
     local path = newest_note()
@@ -299,10 +402,8 @@ function TheDesk:tileDefs()
         { title = _("Weather"), action = function()
             self:fire("ShowWeather", _("The Weather plugin isn't installed.")) end },
         -- Notes + utilities
-        { title = _("New note"), action = function()
-            self:closeDesk(); self:newNote() end },
         { title = _("Notes"), action = function()
-            self:closeDesk(); open_folder(NOTES_DIR) end },
+            self:notesBrowser() end },
         { title = _("Sync notes"), action = function()
             self:closeDesk(); self:syncNotes() end },
         { title = _("Books"), action = function()
